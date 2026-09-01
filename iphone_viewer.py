@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -167,21 +168,30 @@ async def pull_bulk(items, dest_dir: str, cancel_event: threading.Event):
     """Explicit bulk transfer: a real, permanent copy (unlike the ephemeral single-open
     cache) since the user asked for these files to land on their machine.
 
-    Chunked (4MB, matching the library's own internal read size) so cancellation is
-    checked between chunks, not just between files - responsive even mid-way through
-    a multi-GB video. Each file is written to a `.partial` name and only renamed to
-    its final name once fully downloaded (atomic on the same filesystem), so a crash,
-    kill, or power loss never leaves a corrupt file sitting under a name that looks
-    complete - Cancel or any abrupt death, the only thing left behind is a `.partial`.
-    Every file that finished before the cancel/death is left exactly as downloaded.
+    Files are transferred smallest-first regardless of the order they were selected in,
+    so quick wins land immediately and any large, slow file is always last - by the time
+    it's the only one running, everything else is already safe, and it's obvious which
+    file the wait is for (see `transfer_progress`'s file name + MB/s + ETA).
+
+    Chunked (4MB, matching the library's own internal read size, confirmed by benchmark
+    to already saturate the USB/AFC tunnel - parallel reads only gained ~5%, not worth
+    the complexity) so cancellation is checked between chunks, not just between files -
+    responsive even mid-way through a multi-GB video. Each file is written to a
+    `.partial` name and only renamed to its final name once fully downloaded (atomic on
+    the same filesystem), so a crash, kill, or power loss never leaves a corrupt file
+    sitting under a name that looks complete - cancel or any abrupt death, the only thing
+    left behind is a `.partial`. Every file that finished before that stays untouched.
     Filenames are folder-prefixed (see local_name_for) since iOS reuses IMG_#### across
     DCIM/xxxAPPLE folders - without that, two different photos can collide and silently
     overwrite (or, worse, false-skip) each other once more than one folder is involved.
     """
     os.makedirs(dest_dir, exist_ok=True)
+    items = sorted(items, key=lambda it: it[1] or 0)
     total_bytes = sum(size or 0 for _, size in items)
     bytes_done = 0
     completed = []
+    interrupted_file = None
+    start = time.monotonic()
 
     async with afc_session() as (_, afc):
         for index, (remote_path, size) in enumerate(items, start=1):
@@ -192,10 +202,16 @@ async def pull_bulk(items, dest_dir: str, cancel_event: threading.Event):
             local_path = os.path.join(dest_dir, name)
             partial_path = local_path + '.partial'
 
+            def report():
+                elapsed = time.monotonic() - start
+                rate = bytes_done / elapsed if elapsed > 0 else 0
+                eta = (total_bytes - bytes_done) / rate if rate > 0 else None
+                ui_queue.put(('transfer_progress', (index, len(items), name, bytes_done, total_bytes, rate, eta)))
+
             if os.path.exists(local_path) and os.path.getsize(local_path) == size:
                 bytes_done += size
                 completed.append(remote_path)
-                ui_queue.put(('transfer_progress', (index, len(items), name, bytes_done, total_bytes)))
+                report()
                 continue
 
             handle = await afc.fopen(remote_path)
@@ -209,17 +225,23 @@ async def pull_bulk(items, dest_dir: str, cancel_event: threading.Event):
                         chunk = await afc.fread(handle, min(MAXIMUM_READ_SIZE, size - offset))
                         f.write(chunk)
                         bytes_done += len(chunk)
-                        ui_queue.put(('transfer_progress', (index, len(items), name, bytes_done, total_bytes)))
+                        report()
             finally:
                 await afc.fclose(handle)
 
             if cancelled_mid_file:
                 os.remove(partial_path)
+                interrupted_file = name
                 break
             os.replace(partial_path, local_path)
             completed.append(remote_path)
 
-    return {'dest_dir': dest_dir, 'completed': completed, 'cancelled': cancel_event.is_set()}
+    return {
+        'dest_dir': dest_dir,
+        'completed': completed,
+        'cancelled': cancel_event.is_set(),
+        'interrupted_file': interrupted_file,
+    }
 
 
 class App:
@@ -451,12 +473,14 @@ class App:
                 elif kind == 'error':
                     self.status_var.set(f'Error: {payload}')
                 elif kind == 'transfer_progress':
-                    index, total, name, bytes_done, total_bytes = payload
+                    index, total, name, bytes_done, total_bytes, rate, eta = payload
                     pct = (bytes_done / total_bytes * 100) if total_bytes else 100
                     self.progress['value'] = pct
+                    eta_str = f', ETA {eta:.0f}s' if eta is not None else ''
                     self.status_var.set(
                         f'Transferring {name} ({index}/{total}) - '
-                        f'{bytes_done / 1_000_000:.0f} / {total_bytes / 1_000_000:.0f} MB ({pct:.0f}%)'
+                        f'{bytes_done / 1_000_000:.0f} / {total_bytes / 1_000_000:.0f} MB '
+                        f'({pct:.0f}%) - {rate / 1_000_000:.1f} MB/s{eta_str}'
                     )
                 elif kind == 'transfer_complete':
                     fut = payload
@@ -466,8 +490,11 @@ class App:
                         result = fut.result()
                         n = len(result['completed'])
                         if result['cancelled']:
+                            stopped_on = (f' (stopped partway through {result["interrupted_file"]})'
+                                          if result['interrupted_file'] else '')
                             self.status_var.set(
-                                f'Cancelled - {n} file(s) already saved to {result["dest_dir"]}, rest skipped.'
+                                f'Cancelled - {n} file(s) already saved to {result["dest_dir"]}, '
+                                f'rest skipped{stopped_on}.'
                             )
                         else:
                             self.status_var.set(f'Transferred {n} file(s) to {result["dest_dir"]}')

@@ -28,11 +28,20 @@ which is a separate channel from MTP and doesn't share its failure modes.
   hold a file lock while generating a thumbnail for whatever's inside, which
   looks exactly like a stuck/leaked file even though nothing in this app is
   holding it open.
-- Transfers show a **live progress bar** (bytes done / total, current
-  filename, which file out of how many) and a **Cancel** button. Cancelling
+- Transfers process **smallest file first**, regardless of selection order, so
+  quick wins land immediately and large/slow files are always last — by the
+  time a big video is the only thing left, everything else is already saved.
+- Transfers show a **live progress bar** (current filename, bytes done/total,
+  MB/s, ETA, which file out of how many) and a **Cancel** button. Cancelling
   stops before or within the file in progress — every file that had already
   finished stays exactly as downloaded; a file cancelled mid-download is
-  deleted (it would otherwise look complete while actually being corrupt).
+  deleted (it would otherwise look complete while actually being corrupt), and
+  each file downloads to a `.partial` name, renamed only once complete, so an
+  abrupt crash/kill (not just a graceful Cancel) can't leave a corrupt file
+  under a name that looks finished either.
+- Local filenames are folder-prefixed (`150APPLE_IMG_0001.HEIC`) because iOS
+  resets its `IMG_####` counter per `DCIM/xxxAPPLE` folder — plain basenames
+  collide across folders once more than one is involved.
 - The file list has a scrollbar, so it stays usable even with a folder full
   of hundreds of photos.
 - If the ephemeral open-cache (see above) can't be fully cleaned up when you
@@ -93,3 +102,15 @@ python -m unittest test_iphone_viewer -v
 
 Pure-logic tests always run. The AFC integration tests auto-skip if no Apple
 device is attached over USB.
+
+## On transfer speed
+
+AFC (this app's protocol) tops out noticeably lower than what Windows' MTP
+driver can sometimes hit, and that's not fixable from here: AFC runs through
+`usbmuxd`'s local TCP-loopback tunnel over the same physical USB link, adding
+a layer MTP's kernel-mode driver doesn't have. A real benchmark (serial reads
+vs. 4 and 8 parallel file handles, verified byte-identical via SHA256) showed
+only a ~5% gain from parallelism — the bottleneck is the tunnel/USB link
+itself, already close to saturated, not client-side chunking inefficiency. If
+a specific transfer feels slow, a different cable or a direct USB port
+(no hub) is more likely to help than anything in this app.

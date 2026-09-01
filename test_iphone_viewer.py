@@ -91,6 +91,27 @@ class AfcIntegrationTest(unittest.TestCase):
             self.assertFalse(any(n.endswith('.partial') for n in os.listdir(dest_dir)),
                               'no .partial files should survive a clean completed transfer')
 
+    def test_pull_bulk_processes_smallest_first(self):
+        """Feeds pull_bulk items in reverse-size order and checks it still completes
+        them smallest-first - quick wins land immediately, slow/large files last."""
+        async def run(dest_dir):
+            async with iphone_viewer.afc_session() as (_, afc):
+                files = await scan_recent(afc, folder_count=1)
+            images = [(p, s) for p, _, s in files if p.lower().endswith(('.jpg', '.png', '.heic')) and s][:4]
+            if len(set(s for _, s in images)) < 2:
+                return None
+            images_desc = sorted(images, key=lambda it: it[1], reverse=True)
+            return images_desc, await pull_bulk(images_desc, dest_dir, threading.Event())
+
+        with tempfile.TemporaryDirectory() as dest_dir:
+            outcome = asyncio.run(run(dest_dir))
+            if outcome is None:
+                self.skipTest('need at least 2 distinctly-sized images in the newest DCIM folder')
+            images_desc, result = outcome
+            size_by_path = dict(images_desc)
+            expected_order = sorted((p for p, _ in images_desc), key=lambda p: size_by_path[p])
+            self.assertEqual(result['completed'], expected_order)
+
     def test_cancel_before_start_transfers_nothing(self):
         async def run(dest_dir):
             async with iphone_viewer.afc_session() as (_, afc):
