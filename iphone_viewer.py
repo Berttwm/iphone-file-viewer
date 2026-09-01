@@ -34,6 +34,7 @@ IMAGE_EXT = {'.heic', '.jpg', '.jpeg', '.png'}
 INITIAL_FOLDERS = 2  # newest N DCIM/xxxAPPLE folders scanned per connect/rescan
 PREVIEW_MAX_PX = 360
 TRANSFER_DEST_DIR = os.path.join(os.path.expanduser('~'), 'Downloads', 'iPhone Transfer')
+VIDEO_PREVIEW_MAX_BYTES = 250_000_000  # see fetch_video_frame_bytes for why this exists
 
 ui_queue: 'queue.Queue' = queue.Queue()
 
@@ -65,6 +66,17 @@ def open_file_external(path: str):
         subprocess.run(['open', path], check=False)
     else:
         subprocess.run(['xdg-open', path], check=False)
+
+
+def set_window_icon(root: tk.Tk):
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        if sys.platform == 'win32':
+            root.iconbitmap(os.path.join(here, 'icon.ico'))
+        else:
+            root.iconphoto(True, tk.PhotoImage(file=os.path.join(here, 'icon.png')))
+    except tk.TclError:
+        pass  # icon files missing - not worth failing app startup over
 
 
 @asynccontextmanager
@@ -152,6 +164,41 @@ async def fetch_preview_bytes(remote_path: str) -> bytes:
     """Read a file straight into memory - never touches local disk."""
     async with afc_session() as (_, afc):
         return await afc.get_file_contents(remote_path)
+
+
+async def fetch_video_frame_bytes(remote_path: str, local_dir: str, size: int) -> bytes:
+    """Downloads the full video into the shared ephemeral cache (the same one
+    double-click-open uses - a preview pre-warms it for a later open, and a later
+    open skips re-downloading a file already fetched for its preview), then asks
+    ffmpeg for one frame.
+
+    Unlike photos, this can't stay memory-only: iPhone-recorded videos put their
+    moov atom (the index ffmpeg needs first) at the END of the file, not the start,
+    so there's no cheap prefix to fetch - confirmed by testing, and a from-scratch
+    HTTP range-proxy to stream only the needed bytes was tried and rejected (it
+    crashed under real ffmpeg retry behavior; too fragile to trust for a preview
+    thumbnail). Capped at VIDEO_PREVIEW_MAX_BYTES so a multi-GB clip can't turn a
+    single click into a multi-minute wait - callers should check the size themselves
+    and skip calling this at all above the cap.
+    """
+    local_path = os.path.join(local_dir, local_name_for(remote_path))
+    if not (os.path.exists(local_path) and os.path.getsize(local_path) == size):
+        async with afc_session() as (_, afc):
+            await afc.pull(remote_path, local_path, progress_bar=False)
+
+    frame_path = local_path + '.frame.jpg'
+    proc = await asyncio.create_subprocess_exec(
+        'ffmpeg', '-y', '-i', local_path, '-frames:v', '1', frame_path,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0 or not os.path.exists(frame_path):
+        raise RuntimeError(f'ffmpeg could not extract a frame: {stderr.decode(errors="replace")[-300:]}')
+    try:
+        with open(frame_path, 'rb') as f:
+            return f.read()
+    finally:
+        os.remove(frame_path)
 
 
 async def pull_and_open(remote_path: str, local_dir: str, expected_size):
@@ -261,6 +308,7 @@ class App:
         root.title('iPhone Recent Files')
         root.geometry('980x460')
         root.protocol('WM_DELETE_WINDOW', self.on_close)
+        set_window_icon(root)
 
         top = ttk.Frame(root, padding=6)
         top.pack(fill=tk.X)
@@ -366,22 +414,33 @@ class App:
             fut = asyncio.run_coroutine_threadsafe(fetch_preview_bytes(remote_path), self.loop)
             fut.add_done_callback(lambda f, rid=req_id: self._on_preview_bytes(rid, f))
         elif ext in VIDEO_EXT:
-            size = (self.row_to_size.get(item) or 0) / 1_000_000
+            size = self.row_to_size.get(item) or 0
             mtime = self.row_to_mtime.get(item)
-            self.show_text_preview(
-                f'{icon_for(remote_path)}\n{name}\n{mtime}\n{size:.1f} MB\n\n'
-                f'(video - double-click to open, no frame preview)'
-            )
+            if 0 < size <= VIDEO_PREVIEW_MAX_BYTES:
+                self.show_text_preview(f'Extracting frame...\n{name}')
+                fut = asyncio.run_coroutine_threadsafe(
+                    fetch_video_frame_bytes(remote_path, self.open_tempdir.name, size), self.loop
+                )
+                fallback = (f'{icon_for(remote_path)}\n{name}\n{mtime}\n{size / 1_000_000:.1f} MB\n\n'
+                            f'(no frame preview: {{reason}})')
+                fut.add_done_callback(lambda f, rid=req_id: self._on_preview_bytes(rid, f, fallback))
+            else:
+                cap_mb = VIDEO_PREVIEW_MAX_BYTES / 1_000_000
+                self.show_text_preview(
+                    f'{icon_for(remote_path)}\n{name}\n{mtime}\n{size / 1_000_000:.1f} MB\n\n'
+                    f'(too large for a frame preview - {cap_mb:.0f}MB cap; double-click to open)'
+                )
         else:
             self.show_text_preview(name)
 
-    def _on_preview_bytes(self, req_id, fut):
+    def _on_preview_bytes(self, req_id, fut, fallback_text=None):
         if req_id != self.preview_request_id:
             return  # selection moved on before this arrived; discard
         try:
             data = fut.result()
         except Exception as e:
-            self.root.after(0, lambda: self.show_text_preview(f'Preview failed:\n{e}'))
+            text = fallback_text.format(reason=e) if fallback_text else f'Preview failed:\n{e}'
+            self.root.after(0, lambda: self.show_text_preview(text))
             return
         self.root.after(0, lambda: self._render_image_preview(req_id, data))
 

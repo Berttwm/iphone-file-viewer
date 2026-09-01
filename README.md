@@ -13,9 +13,16 @@ which is a separate channel from MTP and doesn't share its failure modes.
 - On connect, it scans the 2 newest `DCIM/xxxAPPLE` folders (where new media
   actually lands) and lists them newest-first. "Load older" expands the scan.
 - **Click** a photo → fetched straight into memory and decoded for preview.
-  Nothing is written to disk. Videos show icon + metadata only (no frame
-  extraction — that needs ffmpeg and a full download of a possibly-huge file
-  just for one frame; not worth it for a preview pane).
+  Nothing is written to disk.
+- **Click** a video under `VIDEO_PREVIEW_MAX_BYTES` (250MB) → downloads the
+  full file into the ephemeral open-cache (see below) and asks ffmpeg for one
+  frame. iPhone videos put their moov atom (the index ffmpeg needs) at the
+  *end* of the file, not the start, so there's no cheap way to grab just a
+  prefix — confirmed by testing, along with a from-scratch HTTP range-proxy
+  meant to stream only the needed bytes, which got real ffmpeg traffic
+  working but proved too fragile under retry/error conditions to trust for a
+  thumbnail. Above the cap, only icon + metadata show, to keep "click to
+  preview" from turning into a multi-minute wait on a multi-GB clip.
 - **Double-click** any file → downloads it once into a per-session temp folder
   and opens it with your OS's default viewer. That folder is deleted
   automatically when you close the app — nothing lingers on disk afterward.
@@ -77,7 +84,7 @@ which is a separate channel from MTP and doesn't share its failure modes.
 pip install -r requirements.txt
 ```
 
-### Platform prerequisites (the USB/pairing layer, not pip-installable)
+### Platform prerequisites (not pip-installable)
 
 - **Windows**: install the [Apple Devices app](https://apps.microsoft.com/detail/9np83lwlpz9k)
   from the Microsoft Store (free). It installs Apple's USB driver
@@ -85,6 +92,10 @@ pip install -r requirements.txt
 - **macOS**: nothing extra — `usbmuxd` is built into the OS.
 - **Linux**: `sudo apt install usbmuxd libimobiledevice6` (or your distro's
   equivalent). If `tkinter` isn't already present: `sudo apt install python3-tk`.
+- **All platforms**: `ffmpeg` on your `PATH`, for video frame previews
+  (e.g. `winget install ffmpeg`, `brew install ffmpeg`, `apt install ffmpeg`).
+  Everything else works fine without it - video rows just fall back to
+  icon + metadata, with the reason shown inline.
 
 ## Run
 

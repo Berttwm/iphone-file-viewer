@@ -12,7 +12,15 @@ import threading
 import unittest
 
 import iphone_viewer
-from iphone_viewer import fetch_preview_bytes, icon_for, local_name_for, pull_bulk, scan_recent
+from iphone_viewer import (
+    fetch_preview_bytes,
+    fetch_video_frame_bytes,
+    icon_for,
+    local_name_for,
+    pull_bulk,
+    scan_recent,
+)
+from PIL import Image
 from pymobiledevice3.services.afc import MAXIMUM_READ_SIZE
 from pymobiledevice3.usbmux import list_devices
 
@@ -71,6 +79,25 @@ class AfcIntegrationTest(unittest.TestCase):
         data, expected_size = asyncio.run(run())
         self.assertEqual(len(data), expected_size)
         self.assertTrue(io.BytesIO(data).read(4), 'fetched bytes should be non-empty and readable')
+
+    def test_fetch_video_frame_bytes_returns_decodable_jpeg(self):
+        async def run(local_dir):
+            async with iphone_viewer.afc_session() as (_, afc):
+                files = await scan_recent(afc, folder_count=2)
+            videos = [(p, s) for p, _, s in files
+                      if p.lower().endswith(('.mov', '.mp4')) and s and s < iphone_viewer.VIDEO_PREVIEW_MAX_BYTES]
+            if not videos:
+                return None
+            remote_path, size = min(videos, key=lambda v: v[1])  # smallest, for a fast test
+            return await fetch_video_frame_bytes(remote_path, local_dir, size)
+
+        with tempfile.TemporaryDirectory() as local_dir:
+            data = asyncio.run(run(local_dir))
+            if data is None:
+                self.skipTest('no video under the preview size cap in the newest 2 folders')
+            img = Image.open(io.BytesIO(data))
+            self.assertGreater(img.width, 0)
+            self.assertGreater(img.height, 0)
 
     def test_pull_bulk_transfers_all_selected_files(self):
         async def run(dest_dir):
