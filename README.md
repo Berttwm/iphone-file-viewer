@@ -20,12 +20,24 @@ which is a separate channel from MTP and doesn't share its failure modes.
   and opens it with your OS's default viewer. That folder is deleted
   automatically when you close the app — nothing lingers on disk afterward.
 - **Ctrl/Shift-click** to select several rows, then **Transfer selected** to
-  copy them permanently to `~/Downloads/iPhone Transfer` (opens that folder
-  when done). This is the one action that leaves a lasting copy on your
-  machine — everything else (preview, single-file open) is memory-only or
-  cleaned up automatically.
+  copy them permanently to the destination shown in the toolbar (**Change...**
+  picks a different folder, default `~/Downloads/iPhone Transfer`). This is
+  the one action that leaves a lasting copy on your machine — everything else
+  (preview, single-file open) is memory-only or cleaned up automatically. The
+  app does **not** open that folder for you afterward — Explorer/Finder can
+  hold a file lock while generating a thumbnail for whatever's inside, which
+  looks exactly like a stuck/leaked file even though nothing in this app is
+  holding it open.
+- Transfers show a **live progress bar** (bytes done / total, current
+  filename, which file out of how many) and a **Cancel** button. Cancelling
+  stops before or within the file in progress — every file that had already
+  finished stays exactly as downloaded; a file cancelled mid-download is
+  deleted (it would otherwise look complete while actually being corrupt).
 - The file list has a scrollbar, so it stays usable even with a folder full
   of hundreds of photos.
+- If the ephemeral open-cache (see above) can't be fully cleaned up when you
+  close the app — because some other app still has a file open — you get a
+  dialog naming exactly which file and where, instead of it silently lingering.
 
 ## Example
 
@@ -44,8 +56,9 @@ which is a separate channel from MTP and doesn't share its failure modes.
 
 4. Click `IMG_0310.JPG` → its thumbnail appears in the right-hand panel
    within about a second, nothing written to disk.
-5. Ctrl-click a few more photos, then **Transfer selected** → they're copied
-   to `~/Downloads/iPhone Transfer`, which opens automatically when done.
+5. Ctrl-click a few more photos, optionally hit **Change...** to pick a
+   destination, then **Transfer selected** → the progress bar tracks bytes
+   transferred across the whole batch; **Cancel** stops cleanly at any point.
 6. Double-click a video instead → it downloads once and opens in your default
    player; that copy disappears when you close the app.
 

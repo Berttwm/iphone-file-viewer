@@ -13,12 +13,13 @@ import sys
 import tempfile
 import threading
 import tkinter as tk
+from contextlib import asynccontextmanager
 from datetime import datetime
-from tkinter import ttk
+from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 from pymobiledevice3.lockdown import create_using_usbmux
-from pymobiledevice3.services.afc import AfcService
+from pymobiledevice3.services.afc import AfcService, MAXIMUM_READ_SIZE
 from pymobiledevice3.usbmux import create_mux
 
 try:
@@ -45,6 +46,16 @@ def icon_for(name: str) -> str:
     return '\U0001F4C4'  # page
 
 
+def local_name_for(remote_path: str) -> str:
+    """Folder-prefixed so files from different DCIM/xxxAPPLE folders never collide - iOS
+    resets its IMG_#### counter per folder, so plain basenames collide constantly once
+    more than one folder is involved (e.g. via "Load older" or a wide multi-select)."""
+    parts = remote_path.split('/')
+    folder = parts[2] if len(parts) >= 3 else ''
+    basename = os.path.basename(remote_path)
+    return f'{folder}_{basename}' if folder else basename
+
+
 def open_file_external(path: str):
     """Open a local file with the OS default handler, cross-platform."""
     if sys.platform == 'win32':
@@ -53,6 +64,20 @@ def open_file_external(path: str):
         subprocess.run(['open', path], check=False)
     else:
         subprocess.run(['xdg-open', path], check=False)
+
+
+@asynccontextmanager
+async def afc_session(serial=None):
+    """Every call site was opening a lockdown connection and never closing it, and
+    AfcService itself opens a *second*, separate connection (own socket + a background
+    reader task) that's only released via `aclose()`/`async with` - never called before.
+    Both showed up as ResourceWarning: unclosed socket. This closes both, always."""
+    lockdown = await create_using_usbmux(serial=serial)
+    try:
+        async with AfcService(lockdown) as afc:
+            yield lockdown, afc
+    finally:
+        await lockdown.close()
 
 
 async def scan_recent(afc: AfcService, folder_count: int):
@@ -86,12 +111,11 @@ async def scan_recent(afc: AfcService, folder_count: int):
 async def handle_connected(mux_device, folder_count: int) -> bool:
     ui_queue.put(('connecting', mux_device.serial))
     try:
-        lockdown = await create_using_usbmux(serial=mux_device.serial)
-        afc = AfcService(lockdown)
-        name = lockdown.short_info.get('DeviceName', mux_device.serial)
-        ui_queue.put(('connected', name))
-        files = await scan_recent(afc, folder_count)
-        ui_queue.put(('files', files))
+        async with afc_session(serial=mux_device.serial) as (lockdown, afc):
+            name = lockdown.short_info.get('DeviceName', mux_device.serial)
+            ui_queue.put(('connected', name))
+            files = await scan_recent(afc, folder_count)
+            ui_queue.put(('files', files))
         return True
     except Exception as e:
         ui_queue.put(('error', f'{e}  (unlock the phone and tap Trust if prompted)'))
@@ -125,34 +149,77 @@ async def device_watch_loop(state: dict):
 
 async def fetch_preview_bytes(remote_path: str) -> bytes:
     """Read a file straight into memory - never touches local disk."""
-    lockdown = await create_using_usbmux()
-    afc = AfcService(lockdown)
-    return await afc.get_file_contents(remote_path)
+    async with afc_session() as (_, afc):
+        return await afc.get_file_contents(remote_path)
 
 
 async def pull_and_open(remote_path: str, local_dir: str, expected_size):
     """Download to an ephemeral session-only folder (deleted when the app closes),
     then hand it to the OS default viewer - external apps need a real file path."""
-    local_path = os.path.join(local_dir, os.path.basename(remote_path))
+    local_path = os.path.join(local_dir, local_name_for(remote_path))
     if not (os.path.exists(local_path) and os.path.getsize(local_path) == expected_size):
-        lockdown = await create_using_usbmux()
-        afc = AfcService(lockdown)
-        await afc.pull(remote_path, local_path, progress_bar=False)
+        async with afc_session() as (_, afc):
+            await afc.pull(remote_path, local_path, progress_bar=False)
     open_file_external(local_path)
 
 
-async def pull_bulk(items, dest_dir: str):
+async def pull_bulk(items, dest_dir: str, cancel_event: threading.Event):
     """Explicit bulk transfer: a real, permanent copy (unlike the ephemeral single-open
-    cache) since the user asked for these files to land on their machine."""
+    cache) since the user asked for these files to land on their machine.
+
+    Chunked (4MB, matching the library's own internal read size) so cancellation is
+    checked between chunks, not just between files - responsive even mid-way through
+    a multi-GB video. Each file is written to a `.partial` name and only renamed to
+    its final name once fully downloaded (atomic on the same filesystem), so a crash,
+    kill, or power loss never leaves a corrupt file sitting under a name that looks
+    complete - Cancel or any abrupt death, the only thing left behind is a `.partial`.
+    Every file that finished before the cancel/death is left exactly as downloaded.
+    Filenames are folder-prefixed (see local_name_for) since iOS reuses IMG_#### across
+    DCIM/xxxAPPLE folders - without that, two different photos can collide and silently
+    overwrite (or, worse, false-skip) each other once more than one folder is involved.
+    """
     os.makedirs(dest_dir, exist_ok=True)
-    lockdown = await create_using_usbmux()
-    afc = AfcService(lockdown)
-    for done, (remote_path, size) in enumerate(items, start=1):
-        local_path = os.path.join(dest_dir, os.path.basename(remote_path))
-        if not (os.path.exists(local_path) and os.path.getsize(local_path) == size):
-            await afc.pull(remote_path, local_path, progress_bar=False)
-        ui_queue.put(('transfer_progress', (done, len(items))))
-    return dest_dir
+    total_bytes = sum(size or 0 for _, size in items)
+    bytes_done = 0
+    completed = []
+
+    async with afc_session() as (_, afc):
+        for index, (remote_path, size) in enumerate(items, start=1):
+            if cancel_event.is_set():
+                break
+            size = size or 0
+            name = local_name_for(remote_path)
+            local_path = os.path.join(dest_dir, name)
+            partial_path = local_path + '.partial'
+
+            if os.path.exists(local_path) and os.path.getsize(local_path) == size:
+                bytes_done += size
+                completed.append(remote_path)
+                ui_queue.put(('transfer_progress', (index, len(items), name, bytes_done, total_bytes)))
+                continue
+
+            handle = await afc.fopen(remote_path)
+            cancelled_mid_file = False
+            try:
+                with open(partial_path, 'wb') as f:
+                    for offset in range(0, size, MAXIMUM_READ_SIZE):
+                        if cancel_event.is_set():
+                            cancelled_mid_file = True
+                            break
+                        chunk = await afc.fread(handle, min(MAXIMUM_READ_SIZE, size - offset))
+                        f.write(chunk)
+                        bytes_done += len(chunk)
+                        ui_queue.put(('transfer_progress', (index, len(items), name, bytes_done, total_bytes)))
+            finally:
+                await afc.fclose(handle)
+
+            if cancelled_mid_file:
+                os.remove(partial_path)
+                break
+            os.replace(partial_path, local_path)
+            completed.append(remote_path)
+
+    return {'dest_dir': dest_dir, 'completed': completed, 'cancelled': cancel_event.is_set()}
 
 
 class App:
@@ -165,7 +232,9 @@ class App:
         self.row_to_mtime = {}
         self.preview_request_id = 0
         self.current_preview_image = None  # keep a ref so Tk doesn't GC it
-        self.open_tempdir = tempfile.TemporaryDirectory(prefix='iphone_viewer_')
+        self.open_tempdir = tempfile.TemporaryDirectory(prefix='iphone_viewer_', ignore_cleanup_errors=True)
+        self.transfer_dest = TRANSFER_DEST_DIR
+        self.cancel_event = None
 
         root.title('iPhone Recent Files')
         root.geometry('980x460')
@@ -177,7 +246,17 @@ class App:
         ttk.Label(top, textvariable=self.status_var).pack(side=tk.LEFT)
         ttk.Button(top, text='Rescan', command=self.rescan).pack(side=tk.RIGHT)
         ttk.Button(top, text='Load older', command=self.load_older).pack(side=tk.RIGHT, padx=4)
-        ttk.Button(top, text='Transfer selected', command=self.transfer_selected).pack(side=tk.RIGHT, padx=4)
+
+        transfer_row = ttk.Frame(root, padding=(6, 0))
+        transfer_row.pack(fill=tk.X)
+        ttk.Button(transfer_row, text='Transfer selected', command=self.transfer_selected).pack(side=tk.LEFT)
+        self.cancel_btn = ttk.Button(transfer_row, text='Cancel', command=self.cancel_transfer, state=tk.DISABLED)
+        self.cancel_btn.pack(side=tk.LEFT, padx=4)
+        self.progress = ttk.Progressbar(transfer_row, mode='determinate', maximum=100, length=200)
+        self.progress.pack(side=tk.LEFT, padx=8)
+        self.dest_var = tk.StringVar(value=f'To: {self.transfer_dest}')
+        ttk.Label(transfer_row, textvariable=self.dest_var).pack(side=tk.LEFT, padx=8)
+        ttk.Button(transfer_row, text='Change...', command=self.choose_destination).pack(side=tk.LEFT)
 
         body = ttk.Frame(root)
         body.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
@@ -210,14 +289,25 @@ class App:
             text='Click a photo to preview it in memory (nothing saved to disk). Double-click '
                  'a file to open it - that copy is deleted when you close this app. '
                  'Ctrl/Shift-click to select several, then "Transfer selected" to save them '
-                 f'permanently to {TRANSFER_DEST_DIR}.',
+                 'permanently to the destination shown above.',
             padding=(6, 0), wraplength=960,
         ).pack(anchor=tk.W)
 
         self.root.after(150, self.drain_queue)
 
     def on_close(self):
-        self.open_tempdir.cleanup()
+        self.open_tempdir.cleanup()  # ignore_cleanup_errors=True: never raises
+        leftover = []
+        if os.path.exists(self.open_tempdir.name):
+            leftover = os.listdir(self.open_tempdir.name)
+        if leftover:
+            messagebox.showwarning(
+                'Files still open',
+                'These files are still open in another app, so they could not be removed:\n\n'
+                + '\n'.join(leftover)
+                + f'\n\nThey remain at:\n{self.open_tempdir.name}\n\n'
+                  'Close whatever app is viewing them, then delete that folder manually.',
+            )
         self.root.destroy()
 
     def rescan(self):
@@ -226,9 +316,8 @@ class App:
 
     async def _rescan_current(self):
         try:
-            lockdown = await create_using_usbmux()
-            afc = AfcService(lockdown)
-            files = await scan_recent(afc, self.state['folder_count'])
+            async with afc_session() as (_, afc):
+                files = await scan_recent(afc, self.state['folder_count'])
             ui_queue.put(('files', files))
         except Exception as e:
             ui_queue.put(('error', str(e)))
@@ -305,15 +394,29 @@ class App:
             pull_and_open(remote_path, self.open_tempdir.name, size), self.loop
         )
 
+    def choose_destination(self):
+        chosen = filedialog.askdirectory(initialdir=self.transfer_dest, title='Choose transfer destination')
+        if chosen:
+            self.transfer_dest = chosen
+            self.dest_var.set(f'To: {self.transfer_dest}')
+
     def transfer_selected(self):
         sel = self.tree.selection()
         if not sel:
             self.status_var.set('No files selected - ctrl/shift-click rows first.')
             return
         items = [(self.row_to_remote[i], self.row_to_size[i]) for i in sel if i in self.row_to_remote]
+        self.cancel_event = threading.Event()
+        self.cancel_btn.configure(state=tk.NORMAL)
+        self.progress['value'] = 0
         self.status_var.set(f'Transferring 0/{len(items)}...')
-        fut = asyncio.run_coroutine_threadsafe(pull_bulk(items, TRANSFER_DEST_DIR), self.loop)
+        fut = asyncio.run_coroutine_threadsafe(pull_bulk(items, self.transfer_dest, self.cancel_event), self.loop)
         fut.add_done_callback(lambda f: ui_queue.put(('transfer_complete', f)))
+
+    def cancel_transfer(self):
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+            self.status_var.set('Cancelling - finishing current chunk...')
 
     def populate(self, files):
         self.tree.delete(*self.tree.get_children())
@@ -348,16 +451,30 @@ class App:
                 elif kind == 'error':
                     self.status_var.set(f'Error: {payload}')
                 elif kind == 'transfer_progress':
-                    done, total = payload
-                    self.status_var.set(f'Transferring {done}/{total}...')
+                    index, total, name, bytes_done, total_bytes = payload
+                    pct = (bytes_done / total_bytes * 100) if total_bytes else 100
+                    self.progress['value'] = pct
+                    self.status_var.set(
+                        f'Transferring {name} ({index}/{total}) - '
+                        f'{bytes_done / 1_000_000:.0f} / {total_bytes / 1_000_000:.0f} MB ({pct:.0f}%)'
+                    )
                 elif kind == 'transfer_complete':
                     fut = payload
+                    self.cancel_btn.configure(state=tk.DISABLED)
+                    self.cancel_event = None
                     try:
-                        dest = fut.result()
-                        self.status_var.set(f'Transferred to {dest}')
-                        open_file_external(dest)
+                        result = fut.result()
+                        n = len(result['completed'])
+                        if result['cancelled']:
+                            self.status_var.set(
+                                f'Cancelled - {n} file(s) already saved to {result["dest_dir"]}, rest skipped.'
+                            )
+                        else:
+                            self.status_var.set(f'Transferred {n} file(s) to {result["dest_dir"]}')
+                        self.progress['value'] = 0
                     except Exception as e:
                         self.status_var.set(f'Transfer failed: {e}')
+                        self.progress['value'] = 0
         except queue.Empty:
             pass
         self.root.after(150, self.drain_queue)

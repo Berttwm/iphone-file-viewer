@@ -6,12 +6,14 @@ The integration test auto-skips if no Apple device is attached over USB.
 import asyncio
 import io
 import os
+import queue
 import tempfile
+import threading
 import unittest
 
-from iphone_viewer import fetch_preview_bytes, icon_for, pull_bulk, scan_recent
-from pymobiledevice3.lockdown import create_using_usbmux
-from pymobiledevice3.services.afc import AfcService
+import iphone_viewer
+from iphone_viewer import fetch_preview_bytes, icon_for, local_name_for, pull_bulk, scan_recent
+from pymobiledevice3.services.afc import MAXIMUM_READ_SIZE
 from pymobiledevice3.usbmux import list_devices
 
 
@@ -28,6 +30,18 @@ class IconForTest(unittest.TestCase):
         self.assertEqual(icon_for('notes.txt'), '\U0001F4C4')
 
 
+class LocalNameForTest(unittest.TestCase):
+    def test_same_basename_different_folders_gets_different_names(self):
+        a = local_name_for('/DCIM/149APPLE/IMG_0001.HEIC')
+        b = local_name_for('/DCIM/150APPLE/IMG_0001.HEIC')
+        self.assertNotEqual(a, b)
+
+    def test_same_remote_path_is_idempotent(self):
+        # required for the "already downloaded, skip re-pull" check to work correctly
+        self.assertEqual(local_name_for('/DCIM/150APPLE/IMG_0001.HEIC'),
+                          local_name_for('/DCIM/150APPLE/IMG_0001.HEIC'))
+
+
 def _device_attached() -> bool:
     return len(asyncio.run(list_devices())) > 0
 
@@ -38,9 +52,8 @@ class AfcIntegrationTest(unittest.TestCase):
 
     def test_scan_recent_returns_sorted_stat_tuples(self):
         async def run():
-            lockdown = await create_using_usbmux()
-            afc = AfcService(lockdown)
-            return await scan_recent(afc, folder_count=1)
+            async with iphone_viewer.afc_session() as (_, afc):
+                return await scan_recent(afc, folder_count=1)
 
         files = asyncio.run(run())
         self.assertGreater(len(files), 0, 'expected at least one file in the newest DCIM folder')
@@ -49,9 +62,8 @@ class AfcIntegrationTest(unittest.TestCase):
 
     def test_fetch_preview_bytes_matches_stat_size(self):
         async def run():
-            lockdown = await create_using_usbmux()
-            afc = AfcService(lockdown)
-            files = await scan_recent(afc, folder_count=1)
+            async with iphone_viewer.afc_session() as (_, afc):
+                files = await scan_recent(afc, folder_count=1)
             path, _, size = next(f for f in files if f[0].lower().endswith(('.jpg', '.png', '.heic')))
             data = await fetch_preview_bytes(path)
             return data, size
@@ -62,17 +74,111 @@ class AfcIntegrationTest(unittest.TestCase):
 
     def test_pull_bulk_transfers_all_selected_files(self):
         async def run(dest_dir):
-            lockdown = await create_using_usbmux()
-            afc = AfcService(lockdown)
-            files = await scan_recent(afc, folder_count=1)
+            async with iphone_viewer.afc_session() as (_, afc):
+                files = await scan_recent(afc, folder_count=1)
             images = [(p, s) for p, _, s in files if p.lower().endswith(('.jpg', '.png', '.heic'))][:2]
-            return images, await pull_bulk(images, dest_dir)
+            return images, await pull_bulk(images, dest_dir, threading.Event())
 
         with tempfile.TemporaryDirectory() as dest_dir:
-            images, returned_dir = asyncio.run(run(dest_dir))
-            self.assertEqual(returned_dir, dest_dir)
+            images, result = asyncio.run(run(dest_dir))
+            self.assertEqual(result['dest_dir'], dest_dir)
+            self.assertFalse(result['cancelled'])
+            self.assertEqual(len(result['completed']), len(images))
             for remote_path, size in images:
-                local_path = os.path.join(dest_dir, os.path.basename(remote_path))
+                local_path = os.path.join(dest_dir, iphone_viewer.local_name_for(remote_path))
+                self.assertTrue(os.path.exists(local_path))
+                self.assertEqual(os.path.getsize(local_path), size)
+            self.assertFalse(any(n.endswith('.partial') for n in os.listdir(dest_dir)),
+                              'no .partial files should survive a clean completed transfer')
+
+    def test_cancel_before_start_transfers_nothing(self):
+        async def run(dest_dir):
+            async with iphone_viewer.afc_session() as (_, afc):
+                files = await scan_recent(afc, folder_count=1)
+            images = [(p, s) for p, _, s in files if p.lower().endswith(('.jpg', '.png', '.heic'))][:2]
+            cancel_event = threading.Event()
+            cancel_event.set()  # already cancelled before pull_bulk even starts
+            return await pull_bulk(images, dest_dir, cancel_event)
+
+        with tempfile.TemporaryDirectory() as dest_dir:
+            result = asyncio.run(run(dest_dir))
+            self.assertTrue(result['cancelled'])
+            self.assertEqual(result['completed'], [])
+            self.assertEqual(os.listdir(dest_dir), [])
+
+    def test_cancel_after_first_file_keeps_it_and_skips_the_rest(self):
+        """Real seam, no sleep-based timing: races the actual ui_queue progress
+        messages pull_bulk emits, and only selects files small enough (<=4MB, one
+        AFC chunk) that the first file is guaranteed to finish atomically before
+        any cancellation check can interrupt it."""
+        async def run(dest_dir):
+            async with iphone_viewer.afc_session() as (_, afc):
+                files = await scan_recent(afc, folder_count=1)
+            small_images = [
+                (p, s) for p, _, s in files
+                if p.lower().endswith(('.jpg', '.png', '.heic')) and s and s <= MAXIMUM_READ_SIZE
+            ][:2]
+            if len(small_images) < 2:
+                return None, small_images
+
+            while not iphone_viewer.ui_queue.empty():
+                iphone_viewer.ui_queue.get_nowait()
+
+            cancel_event = threading.Event()
+            task = asyncio.create_task(pull_bulk(small_images, dest_dir, cancel_event))
+            while True:
+                try:
+                    kind, payload = iphone_viewer.ui_queue.get_nowait()
+                except queue.Empty:
+                    await asyncio.sleep(0.005)
+                    continue
+                if kind == 'transfer_progress' and payload[0] == 1:
+                    cancel_event.set()  # file 1 (single-chunk) is already fully written by now
+                    break
+            return await task, small_images
+
+        with tempfile.TemporaryDirectory() as dest_dir:
+            result, images = asyncio.run(run(dest_dir))
+            if result is None:
+                self.skipTest('need at least 2 images <=4MB in the newest DCIM folder')
+            self.assertTrue(result['cancelled'])
+            self.assertEqual(result['completed'], [images[0][0]])
+            first_local = os.path.join(dest_dir, iphone_viewer.local_name_for(images[0][0]))
+            second_local = os.path.join(dest_dir, iphone_viewer.local_name_for(images[1][0]))
+            self.assertTrue(os.path.exists(first_local))
+            self.assertEqual(os.path.getsize(first_local), images[0][1])
+            self.assertFalse(os.path.exists(second_local), 'second file must never have started')
+            self.assertFalse(any(n.endswith('.partial') for n in os.listdir(dest_dir)),
+                              'a cancelled-before-start file must leave no .partial either')
+
+    def test_same_basename_in_different_folders_does_not_collide(self):
+        """Real seam: DCIM/xxxAPPLE folders reset their IMG_#### counter, so two distinct
+        photos in different folders commonly share a basename. Without folder-prefixing,
+        the second pull would silently overwrite (or false-skip, if sizes coincide) the
+        first - this proves both land as distinct files with their own correct bytes."""
+        async def run(dest_dir):
+            async with iphone_viewer.afc_session() as (_, afc):
+                files = await scan_recent(afc, folder_count=3)
+            by_basename = {}
+            for path, _, size in files:
+                by_basename.setdefault(os.path.basename(path), []).append((path, size))
+            collisions = [v for v in by_basename.values() if len(v) >= 2]
+            if not collisions:
+                return None
+            pair = collisions[0][:2]
+            result = await pull_bulk(list(pair), dest_dir, threading.Event())
+            return pair, result
+
+        with tempfile.TemporaryDirectory() as dest_dir:
+            outcome = asyncio.run(run(dest_dir))
+            if outcome is None:
+                self.skipTest('no cross-folder basename collision in the newest 3 folders')
+            pair, result = outcome
+            self.assertEqual(len(result['completed']), 2)
+            local_names = {iphone_viewer.local_name_for(p) for p, _ in pair}
+            self.assertEqual(len(local_names), 2, 'folder-prefixed names must differ')
+            for remote_path, size in pair:
+                local_path = os.path.join(dest_dir, iphone_viewer.local_name_for(remote_path))
                 self.assertTrue(os.path.exists(local_path))
                 self.assertEqual(os.path.getsize(local_path), size)
 
