@@ -13,12 +13,27 @@ pip install pyinstaller
 
 [Inno Setup](https://jrsoftware.org/isinfo.php) (free) - `winget install JRSoftware.InnoSetup`.
 
-## Build
+## The fast path: after any source change
+
+```powershell
+.\rebuild_and_install.ps1
+```
+
+Rebuilds the exe, recompiles the installer, and silently reinstalls it -
+the desktop shortcut and Start Menu entry immediately run the new build.
+This is the loop for "change the code, see it on the desktop app": edit
+`iphone_viewer.py`, run the script, done. It doesn't touch the GitHub
+release - that's a separate, deliberate step (see below) since not every
+local rebuild should go out to other people.
+
+## Build (what the script above actually runs)
 
 ```bash
 pyinstaller --noconfirm --onefile --windowed \
   --name "iPhone Recent Files" \
   --icon icon.ico \
+  --add-data "icon.ico;." \
+  --add-data "icon.png;." \
   --collect-all pymobiledevice3 \
   --collect-all pillow_heif \
   --hidden-import PIL._tkinter_finder \
@@ -27,8 +42,17 @@ pyinstaller --noconfirm --onefile --windowed \
 
 `--collect-all pymobiledevice3` matters - it's a large package with a lot of
 service modules PyInstaller's default import scanner won't all discover on
-its own. Produces `dist/iPhone Recent Files.exe` (~95MB, everything bundled -
-Python runtime, Tk, Pillow, pymobiledevice3 and its dependencies).
+its own. `--icon icon.ico` only sets the .exe file's own Explorer/taskbar
+icon - it does NOT make `icon.ico`/`icon.png` available to the running app
+for `set_window_icon()`'s in-window title-bar icon; that needs the separate
+`--add-data` flags (`;.` on Windows, `:.` on macOS/Linux) to actually bundle
+them as files the frozen app can open via `sys._MEIPASS` at runtime. Missing
+this was a real bug in the first build - the packaged exe's file/taskbar icon
+looked right, but its own window used Tk's default icon, because
+`set_window_icon()` was silently failing (caught, so the app still launched
+fine) rather than crashing loudly. Produces `dist/iPhone Recent Files.exe`
+(~95MB, everything bundled - Python runtime, Tk, Pillow, pymobiledevice3 and
+its dependencies).
 
 Then compile the installer:
 
@@ -39,6 +63,24 @@ ISCC.exe installer.iss
 Produces `Output/iPhone-Recent-Files-Setup.exe`. Per-user install (no admin/UAC
 prompt), Start Menu entry, optional desktop shortcut (checked by default),
 proper uninstaller registered with Windows.
+
+`build/`, `dist/`, and `Output/` are all gitignored - they're regenerable
+byproducts, not source. Don't commit a built exe; it belongs as a GitHub
+Release asset instead (a binary in git history bloats every future clone
+forever, a release asset doesn't).
+
+## Publishing a build to the GitHub Release
+
+Local rebuilds via the script above only update your own desktop app. To
+also update what other people download from
+[Releases](https://github.com/Berttwm/iphone-file-viewer/releases):
+
+```bash
+gh release upload v1.0.0 "Output/iPhone-Recent-Files-Setup.exe" --clobber
+```
+
+(`--clobber` replaces the existing asset. Bump the tag/`AppVersion` in
+`installer.iss` first if this is a real version bump rather than a quick fix.)
 
 ## What's verified, what isn't
 

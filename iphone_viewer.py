@@ -69,7 +69,12 @@ def open_file_external(path: str):
 
 
 def set_window_icon(root: tk.Tk):
-    here = os.path.dirname(os.path.abspath(__file__))
+    # sys._MEIPASS is where PyInstaller's onefile build actually extracts bundled
+    # data at runtime - __file__ alone resolves inside that temp extraction dir
+    # too, but data files only end up there if explicitly bundled (--add-data);
+    # icon.ico/icon.png weren't, so this silently no-ops in a packaged build
+    # unless BUILD.md's --add-data flags are used (see below).
+    here = getattr(sys, '_MEIPASS', None) or os.path.dirname(os.path.abspath(__file__))
     try:
         if sys.platform == 'win32':
             root.iconbitmap(os.path.join(here, 'icon.ico'))

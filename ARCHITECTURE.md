@@ -75,6 +75,17 @@ a genuinely different file. Verified with a live test that finds a real
 cross-folder collision on whatever phone is attached (skips itself if none
 exists in the currently scanned folders).
 
+**Overlapping transfers**: `transfer_selected()` refuses to start a second
+transfer while one is already running, rather than silently starting a
+second `pull_bulk` concurrently. Without this, a second click would
+reassign `self.cancel_event` to the new transfer, orphaning the first one's
+- Cancel would only ever reach whichever transfer started last - and both
+transfers' progress messages would interleave in the status bar. Traced
+from a real screenshot showing 3 rows highlighted in the Treeview but a
+transfer that had only processed 1 file; Tk's multi-select mechanism itself
+(`selection_add`, what ctrl-click calls internally) was verified separately
+and works correctly, so this reentrancy gap was the actual explanation.
+
 ## Per-file download speed: three angles tried, none helped
 
 Two separate things were tried, both correctness-verified via whole-file
@@ -159,3 +170,13 @@ tests. Integration tests auto-skip (not fail) when no device is attached, or
 when the specific condition being tested doesn't naturally exist on the
 currently-scanned folders (e.g. no cross-folder filename collision, no video
 under the preview cap).
+
+The one exception to "real seam, real device": `AppTransferSelectionTest`
+drives the actual Tk `App` class (real Treeview, real `selection_add`/
+`selection_set`) but replaces `pull_bulk`/`fetch_preview_bytes` with fakes
+that just capture their arguments. This isn't mocking AFC's protocol - it's
+isolating one real seam (does the UI correctly translate a multi-row
+selection into transfer arguments?) from another already covered elsewhere
+(does `pull_bulk` itself work?), so it runs fast and without a device,
+which is appropriate here since the thing being tested is Tk's selection
+state and this app's own wiring, not anything AFC-specific.
