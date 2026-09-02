@@ -220,10 +220,21 @@ async def pull_bulk(items, dest_dir: str, cancel_event: threading.Event):
     it's the only one running, everything else is already safe, and it's obvious which
     file the wait is for (see `transfer_progress`'s file name + MB/s + ETA).
 
-    Chunked (4MB, matching the library's own internal read size, confirmed by benchmark
-    to already saturate the USB/AFC tunnel - parallel reads only gained ~5%, not worth
-    the complexity) so cancellation is checked between chunks, not just between files -
-    responsive even mid-way through a multi-GB video. Each file is written to a
+    Chunked (4MB, matching the library's own internal read size) so cancellation is
+    checked between chunks, not just between files - responsive even mid-way through
+    a multi-GB video. Files at or under one chunk skip the fopen/fseek/fread/fclose
+    dance for a single get_file_contents() round trip instead - most of a typical
+    library (every photo, screenshot, short clip).
+
+    Per-file download is NOT parallelized, on real evidence: multiple concurrent
+    reads within one AFC session gained ~5% (37→39 MB/s); genuinely independent
+    sessions (separate lockdown connections, not just separate handles) were then
+    tested against an 11.26GB file and came out SLOWER (0.85-0.94x) than one
+    session, correctness confirmed via whole-file SHA256 either way. The USB
+    link/usbmuxd's single-channel-per-device scheduling is the real ceiling, not
+    anything client-side session or handle count can work around.
+
+    Each file is written to a
     `.partial` name and only renamed to its final name once fully downloaded (atomic on
     the same filesystem), so a crash, kill, or power loss never leaves a corrupt file
     sitting under a name that looks complete - cancel or any abrupt death, the only thing
@@ -261,25 +272,37 @@ async def pull_bulk(items, dest_dir: str, cancel_event: threading.Event):
                 report()
                 continue
 
-            handle = await afc.fopen(remote_path)
-            cancelled_mid_file = False
-            try:
+            if size <= MAXIMUM_READ_SIZE:
+                # one round trip beats fopen+fseek+fread+fclose for anything that
+                # already fits in a single chunk - and it's most of a typical library
+                # (every photo, screenshot, short clip), so this isn't a rare case
+                if cancel_event.is_set():
+                    break
                 with open(partial_path, 'wb') as f:
-                    for offset in range(0, size, MAXIMUM_READ_SIZE):
-                        if cancel_event.is_set():
-                            cancelled_mid_file = True
-                            break
-                        chunk = await afc.fread(handle, min(MAXIMUM_READ_SIZE, size - offset))
-                        f.write(chunk)
-                        bytes_done += len(chunk)
-                        report()
-            finally:
-                await afc.fclose(handle)
+                    f.write(await afc.get_file_contents(remote_path))
+                bytes_done += size
+                report()
+            else:
+                handle = await afc.fopen(remote_path)
+                cancelled_mid_file = False
+                try:
+                    with open(partial_path, 'wb') as f:
+                        for offset in range(0, size, MAXIMUM_READ_SIZE):
+                            if cancel_event.is_set():
+                                cancelled_mid_file = True
+                                break
+                            chunk = await afc.fread(handle, min(MAXIMUM_READ_SIZE, size - offset))
+                            f.write(chunk)
+                            bytes_done += len(chunk)
+                            report()
+                finally:
+                    await afc.fclose(handle)
 
-            if cancelled_mid_file:
-                os.remove(partial_path)
-                interrupted_file = name
-                break
+                if cancelled_mid_file:
+                    os.remove(partial_path)
+                    interrupted_file = name
+                    break
+
             os.replace(partial_path, local_path)
             completed.append(remote_path)
 

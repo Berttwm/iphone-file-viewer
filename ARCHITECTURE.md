@@ -1,0 +1,126 @@
+# How it works, and why
+
+The README stays example-driven on purpose. This is the "why" behind it, for
+anyone modifying the app or just curious.
+
+## Why AFC instead of MTP
+
+Windows' native "This PC → iPhone" view uses MTP, and that view can get stuck
+showing a stale folder tree until you restart the phone or reinstall its
+driver. AFC (Apple File Conduit — the protocol iTunes/Finder use) is a
+separate service on the phone from the MTP responder, reached over `usbmuxd`
+instead of Windows' WPD stack, so it doesn't share MTP's failure modes.
+
+## Device detection: event-driven, not polled
+
+`usbmuxd` supports a `Listen` subscription that pushes Attach/Detach
+notifications — the app holds one open and reacts to it, rather than polling
+`usbmux list` on a timer. Zero idle cost between events.
+
+## Scanning
+
+Only the 2 newest `DCIM/xxxAPPLE` folders are scanned on connect (where new
+media actually lands); "Load older" expands that. Files are read via AFC's
+`stat`, sorted newest-first by `st_mtime`.
+
+## Preview
+
+**Photos**: `AfcService.get_file_contents()` reads bytes straight into
+memory and decodes them with Pillow (+ `pillow-heif` for HEIC). Nothing
+touches disk.
+
+**Video** (only under `VIDEO_PREVIEW_MAX_BYTES`, 250MB): downloads the full
+file, then asks `ffmpeg` for one frame. This can't stay memory-only —
+iPhone-recorded videos put their `moov` atom (the index ffmpeg needs first)
+at the *end* of the file, not the start, confirmed by testing a small
+prefix against a real 13.6GB video (`ffmpeg` reported "moov atom not
+found" at 5MB, 20MB, and 50MB prefixes). A from-scratch HTTP range-proxy was
+also built and tested — a tiny local server translating ffmpeg's byte-range
+HTTP requests into AFC `fseek`/`fread` calls, so only the needed bytes (tail
+for the index, then the relevant frame data) would transfer regardless of
+file size. It got real `ffmpeg` traffic working, but crashed into a runaway
+retry loop under real error conditions (hundreds of `socket.send() raised
+exception` before it was killed) — too fragile to trust for a preview
+thumbnail, so it was abandoned in favor of the simpler, already-proven
+full-download path with a size cap. Above the cap, or on any extraction
+failure (including no `ffmpeg` on `PATH`), the preview falls back to icon +
+metadata with the reason shown inline.
+
+## Transfer (bulk, permanent copies)
+
+**Order**: smallest file first, regardless of selection order — a large
+file is always last, so quick files land immediately and, if a big one is
+still running, it's obvious that's what the wait is for.
+
+**Reads**: chunked at 4MB (`MAXIMUM_READ_SIZE`, matching the library's own
+internal size) via `fopen`/`fseek`/`fread`/`fclose`, so cancellation can be
+checked between chunks — responsive mid-way through a multi-GB file, not
+just between files. Files at or under one chunk skip that entirely for a
+single `get_file_contents()` round trip (most of a typical library: every
+photo, screenshot, short clip).
+
+**Crash/cancel safety**: each file downloads to a `.partial` name and is
+only renamed to its final name once fully written (`os.replace`, atomic on
+the same filesystem) — so a crash, kill, or power loss can't leave a corrupt
+file sitting under a name that looks complete. Cancelling mid-file removes
+that file's `.partial`; every file that had already finished stays exactly
+as downloaded, untouched.
+
+**Filenames**: folder-prefixed (`150APPLE_IMG_0001.HEIC`) via
+`local_name_for()`, because iOS resets its `IMG_####` counter per
+`DCIM/xxxAPPLE` folder. Without this, two different photos in different
+folders can share a basename and silently overwrite each other — or worse,
+a size coincidence makes the "already downloaded, skip" check falsely skip
+a genuinely different file. Verified with a live test that finds a real
+cross-folder collision on whatever phone is attached (skips itself if none
+exists in the currently scanned folders).
+
+## Per-file download parallelism: tested, not adopted
+
+Two separate things were tried, both correctness-verified via whole-file
+SHA256 against a serial baseline before even looking at timing:
+
+1. **Multiple concurrent reads within one AFC session** (several `fopen`
+   handles on the same connection, each seeked to its own offset, read
+   concurrently): ~5% faster (37.3 → 39.0 MB/s on an 884MB file, 4 and 8
+   handles tested).
+2. **Multiple independent AFC sessions** (separate lockdown connections,
+   separate sockets to `usbmuxd`, not just separate handles) splitting one
+   file into N sectors downloaded concurrently: tested against an 11.26GB
+   real video (`150APPLE_IMG_0311.MOV`), 2/4/8 sessions all came out
+   *slower* than one session (0.85–0.94x on an 800MB slice) — extra
+   sessions add lockdown-handshake overhead without unlocking any extra
+   bandwidth.
+
+Both point to the same conclusion: the ceiling is the physical USB link and
+`usbmuxd`'s single-channel-per-device scheduling, not anything client-side
+concurrency can route around. `pull_bulk` stays single-session, sequential
+per file — the smallest-first ordering and live progress/ETA are what
+actually make large transfers feel better, not parallel reads.
+
+## Ephemeral open-cache
+
+Double-click-to-open downloads into a `tempfile.TemporaryDirectory` shared
+for the app's lifetime, so repeated opens of the same file skip re-downloading.
+`ignore_cleanup_errors=True` means closing the app never raises even if a
+file is still open elsewhere (e.g. its viewer app hasn't released it yet) —
+but the app then checks what's left and shows a dialog naming exactly which
+file and where, rather than claiming a clean exit it didn't actually have.
+
+## Resource cleanup
+
+Both `create_using_usbmux()`'s lockdown connection and `AfcService`'s own
+separate connection (own socket, own background reader task) need explicit
+closing — the latter only via `AfcService.aclose()`/`async with AfcService(...)`,
+easy to miss since regular use doesn't require it. `afc_session()` wraps
+both; verified leak-free with `python -W error::ResourceWarning`.
+
+## Testing
+
+Tests live at the real AFC seam against whatever iPhone is attached — no
+mocking of the AFC protocol, since a hand-rolled mock would test the mock,
+not the code. Pure logic (`icon_for`, `local_name_for`) gets ordinary unit
+tests. Integration tests auto-skip (not fail) when no device is attached, or
+when the specific condition being tested doesn't naturally exist on the
+currently-scanned folders (e.g. no cross-folder filename collision, no video
+under the preview cap).

@@ -155,25 +155,28 @@ class AfcIntegrationTest(unittest.TestCase):
             self.assertEqual(os.listdir(dest_dir), [])
 
     def test_cancel_after_first_file_keeps_it_and_skips_the_rest(self):
-        """Real seam, no sleep-based timing: races the actual ui_queue progress
-        messages pull_bulk emits, and only selects files small enough (<=4MB, one
-        AFC chunk) that the first file is guaranteed to finish atomically before
-        any cancellation check can interrupt it."""
+        """Real seam, no sleep-based timing: races the actual ui_queue progress messages
+        pull_bulk emits. File 1 must be <=4MB (the one-shot get_file_contents path, so
+        it's guaranteed to land atomically before any cancellation check can interrupt
+        it) and file 2 must be well over one chunk (so it has many internal await
+        points - chunk-sized files now complete in a single await, which left too
+        little real wall-clock time for a fixed-size file 2 to reliably still be
+        mid-download when cancel_event.set() lands; a large file 2 removes that race)."""
         async def run(dest_dir):
             async with iphone_viewer.afc_session() as (_, afc):
                 files = await scan_recent(afc, folder_count=1)
-            small_images = [
-                (p, s) for p, _, s in files
-                if p.lower().endswith(('.jpg', '.png', '.heic')) and s and s <= MAXIMUM_READ_SIZE
-            ][:2]
-            if len(small_images) < 2:
-                return None, small_images
+            small = next(((p, s) for p, _, s in files
+                          if p.lower().endswith(('.jpg', '.png', '.heic')) and s and s <= MAXIMUM_READ_SIZE), None)
+            large = next(((p, s) for p, _, s in files if s and s > 20_000_000), None)
+            if small is None or large is None:
+                return None, None
+            items = [small, large]
 
             while not iphone_viewer.ui_queue.empty():
                 iphone_viewer.ui_queue.get_nowait()
 
             cancel_event = threading.Event()
-            task = asyncio.create_task(pull_bulk(small_images, dest_dir, cancel_event))
+            task = asyncio.create_task(pull_bulk(items, dest_dir, cancel_event))
             while True:
                 try:
                     kind, payload = iphone_viewer.ui_queue.get_nowait()
@@ -181,21 +184,21 @@ class AfcIntegrationTest(unittest.TestCase):
                     await asyncio.sleep(0.005)
                     continue
                 if kind == 'transfer_progress' and payload[0] == 1:
-                    cancel_event.set()  # file 1 (single-chunk) is already fully written by now
+                    cancel_event.set()  # file 1 (one-shot, <=4MB) is already fully written by now
                     break
-            return await task, small_images
+            return await task, items
 
         with tempfile.TemporaryDirectory() as dest_dir:
             result, images = asyncio.run(run(dest_dir))
             if result is None:
-                self.skipTest('need at least 2 images <=4MB in the newest DCIM folder')
+                self.skipTest('need one image <=4MB and one file >20MB in the newest DCIM folder')
             self.assertTrue(result['cancelled'])
             self.assertEqual(result['completed'], [images[0][0]])
             first_local = os.path.join(dest_dir, iphone_viewer.local_name_for(images[0][0]))
             second_local = os.path.join(dest_dir, iphone_viewer.local_name_for(images[1][0]))
             self.assertTrue(os.path.exists(first_local))
             self.assertEqual(os.path.getsize(first_local), images[0][1])
-            self.assertFalse(os.path.exists(second_local), 'second file must never have started')
+            self.assertFalse(os.path.exists(second_local), 'second file must never have completed')
             self.assertFalse(any(n.endswith('.partial') for n in os.listdir(dest_dir)),
                               'a cancelled-before-start file must leave no .partial either')
 
