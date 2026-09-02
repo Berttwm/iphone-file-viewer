@@ -10,11 +10,23 @@ phone over a different protocol (AFC) that doesn't share that failure mode.
 
 ## Install
 
+**Windows, no Python needed:** download `iPhone-Recent-Files-Setup.exe` from
+[Releases](https://github.com/Berttwm/iphone-file-viewer/releases), run it,
+and launch from the Start Menu or desktop shortcut it creates. Per-user
+install, no admin prompt.
+
+**macOS, Linux, or running from source on Windows:**
+
 ```bash
 pip install -r requirements.txt
+python iphone_viewer.py
 ```
 
-**Also needed, not pip-installable:**
+(Building the Windows installer yourself, or a macOS/Linux one — which
+doesn't exist yet, see [BUILD.md](BUILD.md) for why — also starts here.)
+
+**Also needed, not pip-installable, on every platform including the Windows
+installer:**
 
 - **Windows**: [Apple Devices app](https://apps.microsoft.com/detail/9np83lwlpz9k)
   from the Microsoft Store (free) — installs Apple's USB driver.
@@ -23,13 +35,8 @@ pip install -r requirements.txt
   distro's equivalent).
 - **All platforms**: `ffmpeg` on your `PATH`, only for video frame previews
   (`winget install ffmpeg` / `brew install ffmpeg` / `apt install ffmpeg`).
-  Everything else works fine without it.
-
-## Run
-
-```bash
-python iphone_viewer.py
-```
+  Everything else works fine without it. Not bundled by the Windows
+  installer either — same requirement either way.
 
 ## Using it
 
@@ -92,3 +99,5 @@ connected device.
 [ARCHITECTURE.md](ARCHITECTURE.md) covers the "why" behind all of the above —
 protocol choice, the video-preview investigation, the parallel-download
 benchmarks, crash safety, resource cleanup, and testing approach.
+[BUILD.md](BUILD.md) covers building the Windows installer (and why there
+isn't a macOS/Linux one yet).

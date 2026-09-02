@@ -3,3 +3,7 @@ __pycache__/
 .venv/
 venv/
 *.log
+build/
+dist/
+Output/
+*.spec
