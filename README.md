@@ -73,9 +73,10 @@ point without touching files that already finished:
   crash/cancel never leaves a corrupt file under a finished-looking name.
 - **Collision-safe filenames** — folder-prefixed, since iOS reuses filename
   counters across `DCIM` folders.
-- **Per-file download parallelism was tested and rejected** — multiple AFC
-  sessions came out *slower* than one, not faster. Real benchmark numbers
-  in [ARCHITECTURE.md](ARCHITECTURE.md).
+- **Download speed was investigated three ways** (concurrent reads, separate
+  AFC sessions, larger request sizes) — none helped; the device hard-caps
+  every single read at 4MB no matter what. Real numbers in
+  [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Test
 

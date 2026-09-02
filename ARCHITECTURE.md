@@ -75,7 +75,7 @@ a genuinely different file. Verified with a live test that finds a real
 cross-folder collision on whatever phone is attached (skips itself if none
 exists in the currently scanned folders).
 
-## Per-file download parallelism: tested, not adopted
+## Per-file download speed: three angles tried, none helped
 
 Two separate things were tried, both correctness-verified via whole-file
 SHA256 against a serial baseline before even looking at timing:
@@ -100,12 +100,38 @@ SHA256 against a serial baseline before even looking at timing:
    back-to-back under the same conditions and landed within 2% of each
    other either way.)
 
-Both experiments point to the same conclusion, confirmed at both partial and
-full scale: the ceiling is the physical USB link and `usbmuxd`'s
-single-channel-per-device scheduling, not anything client-side concurrency
-can route around. `pull_bulk` stays single-session, sequential per file -
-the smallest-first ordering and live progress/ETA are what actually make
-large transfers feel better, not parallel reads.
+A third angle, not about concurrency at all: is `MAXIMUM_READ_SIZE` (4MB) a
+real limit, or just this library's own conservative choice, leaving a
+protocol-level knob on the table? Traced this directly rather than guessing:
+
+- `fread()`'s request just carries a plain `size` field with no documented
+  ceiling in the client code - so a raw request for 8/16/32MB in a single
+  operation was tried, bypassing the library's auto-splitting entirely. The
+  **device itself hard-caps every single read at exactly 4,194,304 bytes**
+  no matter what's asked for (confirmed at 8, 16, and 32MB requests, all
+  truncated to exactly 4MB) - `MAXIMUM_READ_SIZE` is already matched to a
+  real device-enforced ceiling, not a self-imposed one.
+- AFC also defines (but this library never calls) `SET_FS_BS` /
+  `SET_SOCKET_BS` opcodes - legacy per-connection block-size negotiation.
+  Both were invoked directly (`struct.pack('<Q', 0x800000)`, the
+  conventional 8MB value) and both came back `INVALID_ARG` - modern iOS
+  (26.4.2 here) has dropped them.
+- With no way to raise the per-request cap, the next question was whether
+  fewer/bigger *requested* sizes still help even though the device silently
+  truncates each to 4MB anyway (e.g. does asking for less overhead per
+  round trip matter): no measurable difference on a real 400MB read
+  (37.3 vs. 37.5 vs. 37.5 MB/s for 4/8/16MB requested sizes, byte-identical
+  via SHA256) - each nominal "bigger" request just costs the same number of
+  underlying 4MB transfers, so there's nothing to save.
+
+All three experiments converge on the same conclusion, from different
+angles: the ceiling is the physical USB link, `usbmuxd`'s
+single-channel-per-device scheduling, and the device's own fixed 4MB
+read cap - not anything a client can negotiate, split, or parallelize its
+way around. `pull_bulk` stays single-session, sequential per file, already
+requesting exactly the size the device will actually honor - the
+smallest-first ordering and live progress/ETA are what actually make large
+transfers feel better, not any read-strategy change.
 
 ## Ephemeral open-cache
 
