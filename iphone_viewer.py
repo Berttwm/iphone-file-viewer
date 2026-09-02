@@ -342,14 +342,16 @@ class App:
 
         transfer_row = ttk.Frame(root, padding=(6, 0))
         transfer_row.pack(fill=tk.X)
-        ttk.Button(transfer_row, text='Transfer selected', command=self.transfer_selected).pack(side=tk.LEFT)
+        self.transfer_btn = ttk.Button(transfer_row, text='Transfer selected', command=self.transfer_selected)
+        self.transfer_btn.pack(side=tk.LEFT)
         self.cancel_btn = ttk.Button(transfer_row, text='Cancel', command=self.cancel_transfer, state=tk.DISABLED)
         self.cancel_btn.pack(side=tk.LEFT, padx=4)
         self.progress = ttk.Progressbar(transfer_row, mode='determinate', maximum=100, length=200)
         self.progress.pack(side=tk.LEFT, padx=8)
         self.dest_var = tk.StringVar(value=f'To: {self.transfer_dest}')
         ttk.Label(transfer_row, textvariable=self.dest_var).pack(side=tk.LEFT, padx=8)
-        ttk.Button(transfer_row, text='Change...', command=self.choose_destination).pack(side=tk.LEFT)
+        self.change_dest_btn = ttk.Button(transfer_row, text='Change...', command=self.choose_destination)
+        self.change_dest_btn.pack(side=tk.LEFT)
 
         body = ttk.Frame(root)
         body.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 6))
@@ -505,12 +507,20 @@ class App:
             self.dest_var.set(f'To: {self.transfer_dest}')
 
     def transfer_selected(self):
+        if self.cancel_event is not None:
+            # a transfer is already running - starting another would silently orphan
+            # the first one's cancel_event (Cancel would only reach whichever transfer
+            # started last) and interleave both transfers' progress in the status bar
+            self.status_var.set('A transfer is already running - wait for it to finish or cancel it first.')
+            return
         sel = self.tree.selection()
         if not sel:
             self.status_var.set('No files selected - ctrl/shift-click rows first.')
             return
         items = [(self.row_to_remote[i], self.row_to_size[i]) for i in sel if i in self.row_to_remote]
         self.cancel_event = threading.Event()
+        self.transfer_btn.configure(state=tk.DISABLED)
+        self.change_dest_btn.configure(state=tk.DISABLED)
         self.cancel_btn.configure(state=tk.NORMAL)
         self.progress['value'] = 0
         self.status_var.set(f'Transferring 0/{len(items)}...')
@@ -567,6 +577,8 @@ class App:
                 elif kind == 'transfer_complete':
                     fut = payload
                     self.cancel_btn.configure(state=tk.DISABLED)
+                    self.transfer_btn.configure(state=tk.NORMAL)
+                    self.change_dest_btn.configure(state=tk.NORMAL)
                     self.cancel_event = None
                     try:
                         result = fut.result()

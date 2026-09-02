@@ -9,7 +9,11 @@ import os
 import queue
 import tempfile
 import threading
+import time
+import tkinter as tk
 import unittest
+import unittest.mock
+from datetime import datetime
 
 import iphone_viewer
 from iphone_viewer import (
@@ -48,6 +52,104 @@ class LocalNameForTest(unittest.TestCase):
         # required for the "already downloaded, skip re-pull" check to work correctly
         self.assertEqual(local_name_for('/DCIM/150APPLE/IMG_0001.HEIC'),
                           local_name_for('/DCIM/150APPLE/IMG_0001.HEIC'))
+
+
+class AppTransferSelectionTest(unittest.TestCase):
+    """Real seam: Tk Treeview selection -> App.transfer_selected() -> pull_bulk's
+    arguments. No device needed - pull_bulk and fetch_preview_bytes are replaced
+    with fakes so this stays fast and hermetic; it's testing the UI wiring (does a
+    multi-row selection actually reach pull_bulk with every selected file?), not
+    AFC itself, which is already covered elsewhere against a real device.
+
+    This exists because a screenshot showed 3 rows highlighted in the Treeview but
+    a transfer that only processed 1 file - tk's selection_add (what ctrl-click
+    calls internally) was verified separately to work correctly, so this test
+    covers the other half: that App actually reads the full selection when asked.
+    """
+
+    def test_transfer_selected_includes_every_ctrl_clicked_row(self):
+        captured = {}
+
+        async def fake_pull_bulk(items, dest_dir, cancel_event):
+            captured['items'] = items
+            return {'dest_dir': dest_dir, 'completed': [p for p, _ in items],
+                     'cancelled': False, 'interrupted_file': None}
+
+        async def fake_fetch_preview_bytes(remote_path):
+            raise RuntimeError('no real preview in this test')
+
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        app = None
+        try:
+            with unittest.mock.patch.object(iphone_viewer, 'pull_bulk', fake_pull_bulk), \
+                 unittest.mock.patch.object(iphone_viewer, 'fetch_preview_bytes', fake_fetch_preview_bytes):
+                root = tk.Tk()
+                root.withdraw()
+                app = iphone_viewer.App(root, loop, {'folder_count': 2})
+                files = [
+                    ('/DCIM/150APPLE/IMG_0001.JPG', datetime.now(), 1000),
+                    ('/DCIM/150APPLE/IMG_0002.JPG', datetime.now(), 2000),
+                    ('/DCIM/150APPLE/IMG_0003.JPG', datetime.now(), 3000),
+                ]
+                app.populate(files)
+                row_ids = list(app.tree.get_children())
+
+                # simulates ctrl-click: row 0, then row 2, deliberately skipping row 1
+                app.tree.selection_set(row_ids[0])
+                app.tree.selection_add(row_ids[2])
+                app.transfer_selected()
+
+                deadline = time.monotonic() + 2
+                while 'items' not in captured and time.monotonic() < deadline:
+                    time.sleep(0.01)
+        finally:
+            if app is not None:
+                app.on_close()
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+
+        self.assertIn('items', captured, 'pull_bulk was never called')
+        selected_paths = {p for p, _ in captured['items']}
+        self.assertEqual(selected_paths, {'/DCIM/150APPLE/IMG_0001.JPG', '/DCIM/150APPLE/IMG_0003.JPG'})
+
+    def test_transfer_selected_refuses_to_start_a_second_overlapping_transfer(self):
+        """The bug a stray click could otherwise cause: starting a second transfer
+        while one is running would silently orphan the first one's cancel_event."""
+        calls = []
+        release = asyncio.Event()
+
+        async def slow_pull_bulk(items, dest_dir, cancel_event):
+            calls.append(items)
+            await release.wait()
+            return {'dest_dir': dest_dir, 'completed': [], 'cancelled': False, 'interrupted_file': None}
+
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        app = None
+        try:
+            with unittest.mock.patch.object(iphone_viewer, 'pull_bulk', slow_pull_bulk):
+                root = tk.Tk()
+                root.withdraw()
+                app = iphone_viewer.App(root, loop, {'folder_count': 2})
+                app.populate([('/DCIM/150APPLE/IMG_0001.JPG', datetime.now(), 1000)])
+                row_id = app.tree.get_children()[0]
+                app.tree.selection_set(row_id)
+
+                app.transfer_selected()  # starts the slow transfer
+                time.sleep(0.05)         # let the coroutine actually begin
+                app.transfer_selected()  # must be refused, not start a second one
+                time.sleep(0.05)
+
+                self.assertEqual(len(calls), 1, 'a second transfer must not have started')
+        finally:
+            loop.call_soon_threadsafe(release.set)
+            if app is not None:
+                app.on_close()
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
 
 
 def _device_attached() -> bool:
