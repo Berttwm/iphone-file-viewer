@@ -86,17 +86,26 @@ SHA256 against a serial baseline before even looking at timing:
    handles tested).
 2. **Multiple independent AFC sessions** (separate lockdown connections,
    separate sockets to `usbmuxd`, not just separate handles) splitting one
-   file into N sectors downloaded concurrently: tested against an 11.26GB
-   real video (`150APPLE_IMG_0311.MOV`), 2/4/8 sessions all came out
-   *slower* than one session (0.85–0.94x on an 800MB slice) — extra
-   sessions add lockdown-handshake overhead without unlocking any extra
-   bandwidth.
+   file into N sectors downloaded concurrently: tested against the real
+   `150APPLE_IMG_0311.MOV` (11.26GB) at two scales -
+   - an 800MB validation slice (fast iteration): 2/4/8 sessions all came out
+     *slower* than one session (0.85–0.94x);
+   - then the **entire file, full scale, to be sure**: serial 560.5s
+     (20.1 MB/s) vs. 4 sessions 571.9s (19.7 MB/s) - 0.98x, again no
+     benefit, whole-file SHA256 identical either way.
 
-Both point to the same conclusion: the ceiling is the physical USB link and
-`usbmuxd`'s single-channel-per-device scheduling, not anything client-side
-concurrency can route around. `pull_bulk` stays single-session, sequential
-per file — the smallest-first ordering and live progress/ETA are what
-actually make large transfers feel better, not parallel reads.
+   (Full-file throughput came in lower than the short 800MB slice's - 20 vs.
+   37 MB/s - most likely sustained-transfer effects over ~9-10 minutes
+   rather than anything about session count, since serial and 4-session ran
+   back-to-back under the same conditions and landed within 2% of each
+   other either way.)
+
+Both experiments point to the same conclusion, confirmed at both partial and
+full scale: the ceiling is the physical USB link and `usbmuxd`'s
+single-channel-per-device scheduling, not anything client-side concurrency
+can route around. `pull_bulk` stays single-session, sequential per file -
+the smallest-first ordering and live progress/ETA are what actually make
+large transfers feel better, not parallel reads.
 
 ## Ephemeral open-cache
 
