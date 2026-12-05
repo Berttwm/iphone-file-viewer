@@ -2,6 +2,8 @@
 # the one-command way to push a source change to the actual desktop app.
 # Windows only (see BUILD.md). Run from this directory.
 
+param([switch]$BuildOnly)
+
 $ErrorActionPreference = "Stop"
 
 Write-Output "1/3 Building exe..."
@@ -21,8 +23,10 @@ $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
 if (-not (Test-Path $iscc)) { $iscc = "ISCC.exe" }  # fall back to PATH
 & $iscc installer.iss
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed" }
+if ($BuildOnly) { return }
 
 Write-Output "3/3 Reinstalling..."
-& ".\Output\iPhone-Recent-Files-Setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+$installer = Join-Path $PSScriptRoot 'Output/iPhone-Recent-Files-Setup.exe'
+$result = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -Wait -PassThru
+if ($result.ExitCode -ne 0) { throw "Installer exited with code $($result.ExitCode)" }
 Write-Output "Done. The desktop app and Start Menu entry now run the new build."
-Write-Output "Remember to also: run the tests, and 'gh release upload v1.0.0 Output\iPhone-Recent-Files-Setup.exe --clobber' if this should reach other people too."

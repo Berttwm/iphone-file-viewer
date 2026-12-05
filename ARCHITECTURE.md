@@ -52,19 +52,22 @@ metadata with the reason shown inline.
 file is always last, so quick files land immediately and, if a big one is
 still running, it's obvious that's what the wait is for.
 
-**Reads**: chunked at 4MB (`MAXIMUM_READ_SIZE`, matching the library's own
-internal size) via `fopen`/`fseek`/`fread`/`fclose`, so cancellation can be
-checked between chunks — responsive mid-way through a multi-GB file, not
-just between files. Files at or under one chunk skip that entirely for a
-single `get_file_contents()` round trip (most of a typical library: every
-photo, screenshot, short clip).
+**Reads**: at most 4MB per request (`MAXIMUM_READ_SIZE`). Small files use a
+single read. The app keeps the background task alive until the window gets
+its result. Otherwise a stalled request can leave the transfer task eligible
+for garbage collection while the UI still shows the last progress update.
 
-**Crash/cancel safety**: each file downloads to a `.partial` name and is
-only renamed to its final name once fully written (`os.replace`, atomic on
-the same filesystem) — so a crash, kill, or power loss can't leave a corrupt
-file sitting under a name that looks complete. Cancelling mid-file removes
-that file's `.partial`; every file that had already finished stays exactly
-as downloaded, untouched.
+**Recovery**: a phone request can wait up to 12 seconds for a response.
+After a lost connection or an unanswered request, the app closes that
+session and retries twice on the same phone. It checks the source size and
+timestamps before seeking to the last byte saved locally. If the phone stays
+unavailable or the source changed, the app reports the failure and enables
+Transfer again. Cancel is checked between requests and before retrying.
+
+**Crash/cancel safety**: each file gets a fresh `.partial` name and is
+renamed to its final name once every expected byte is written (`os.replace`,
+atomic on the same filesystem). Cancellation or a handled failure removes
+the current partial. A complete copy from an earlier transfer stays in place.
 
 **Filenames**: folder-prefixed (`150APPLE_IMG_0001.HEIC`) via
 `local_name_for()`, because iOS resets its `IMG_####` counter per
@@ -171,7 +174,7 @@ when the specific condition being tested doesn't naturally exist on the
 currently-scanned folders (e.g. no cross-folder filename collision, no video
 under the preview cap).
 
-The one exception to "real seam, real device": `AppTransferSelectionTest`
+`AppTransferSelectionTest`
 drives the actual Tk `App` class (real Treeview, real `selection_add`/
 `selection_set`) but replaces `pull_bulk`/`fetch_preview_bytes` with fakes
 that just capture their arguments. This isn't mocking AFC's protocol - it's
@@ -180,3 +183,8 @@ selection into transfer arguments?) from another already covered elsewhere
 (does `pull_bulk` itself work?), so it runs fast and without a device,
 which is appropriate here since the thing being tested is Tk's selection
 state and this app's own wiring, not anything AFC-specific.
+
+The regression checks also force garbage collection while a Tk transfer is
+waiting and make one file read stop responding. They verify that the transfer
+task survives, the next session resumes at the correct offset, and the bytes
+on disk match the source.

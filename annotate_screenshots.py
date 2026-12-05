@@ -2,11 +2,10 @@
 for the README. Run once; output goes to docs/. Not needed at runtime.
 """
 import os
+import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
-SRC1 = r'C:\Users\Bertrand\AppData\Local\Packages\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TempState\ScreenClip\{49CF27D1-9058-4658-903C-9A2A90302B48}.png'
-SRC2 = r'C:\Users\Bertrand\AppData\Local\Packages\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TempState\ScreenClip\{7AECA794-1F87-4739-B29B-289860F6BC2C}.png'
 OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'docs')
 
 HIGHLIGHT = (216, 67, 21)
@@ -49,11 +48,11 @@ def with_legend(img, entries):
     return out
 
 
-def main():
+def main(list_screenshot, transfer_screenshot):
     os.makedirs(OUT_DIR, exist_ok=True)
 
     # 1. Clean hero shot for the top of the README - no annotation
-    img1 = Image.open(SRC1).convert('RGB')
+    img1 = Image.open(list_screenshot).convert('RGB')
     img1.save(os.path.join(OUT_DIR, 'screenshot-list.png'))
 
     # 2. Same screenshot, marker on the preview pane
@@ -64,12 +63,12 @@ def main():
     out2.save(os.path.join(OUT_DIR, 'screenshot-preview.png'))
 
     # 3. Transfer-in-progress shot, markers + legend
-    img3 = Image.open(SRC2).convert('RGB')
+    img3 = Image.open(transfer_screenshot).convert('RGB')
     d = ImageDraw.Draw(img3)
     marker(d, (15, 33), 1)     # live status line
     marker(d, (122, 79), 2)    # Cancel button
     marker(d, (192, 79), 3)    # progress bar
-    marker(d, (730, 79), 4)    # destination + Change...
+    marker(d, (614, 79), 4)    # destination + Change...
     out3 = with_legend(img3, [
         (1, 'Live status: current file, bytes done/total, speed, ETA'),
         (2, 'Cancel - stops cleanly, keeps every file already finished'),
@@ -78,11 +77,10 @@ def main():
     ])
     out3.save(os.path.join(OUT_DIR, 'screenshot-transfer.png'))
 
-    for f in os.listdir(OUT_DIR):
-        if f.endswith('v2-check.png'):
-            os.remove(os.path.join(OUT_DIR, f))
     print('wrote', os.listdir(OUT_DIR))
 
 
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) != 3:
+        raise SystemExit('Usage: annotate_screenshots.py LIST_SCREENSHOT TRANSFER_SCREENSHOT')
+    main(*sys.argv[1:])

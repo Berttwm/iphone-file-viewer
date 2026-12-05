@@ -62,8 +62,9 @@ app.
 
 **4. Select several files (Ctrl/Shift-click) to transfer them permanently.**
 Pick a destination with **Change...**, then **Transfer selected**. A live
-progress bar tracks bytes, speed, and ETA; **Cancel** stops cleanly at any
-point without touching files that already finished:
+progress bar tracks bytes, speed, and ETA. If the phone briefly stops
+responding, the app reconnects and continues the current file. **Cancel**
+keeps files that already finished.
 
 ![Transfer with progress bar](docs/screenshot-transfer.png)
 

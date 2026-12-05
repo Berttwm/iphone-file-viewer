@@ -14,13 +14,17 @@ import tempfile
 import threading
 import time
 import tkinter as tk
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
+from pymobiledevice3.exceptions import (
+    AfcException, BadDevError, ConnectionFailedError, ConnectionTerminatedError,
+    DeviceNotFoundError, NoDeviceConnectedError,
+)
 from pymobiledevice3.lockdown import create_using_usbmux
-from pymobiledevice3.services.afc import AfcService, MAXIMUM_READ_SIZE
+from pymobiledevice3.services.afc import AfcError, AfcService, MAXIMUM_READ_SIZE
 from pymobiledevice3.usbmux import create_mux
 
 try:
@@ -35,6 +39,8 @@ INITIAL_FOLDERS = 2  # newest N DCIM/xxxAPPLE folders scanned per connect/rescan
 PREVIEW_MAX_PX = 360
 TRANSFER_DEST_DIR = os.path.join(os.path.expanduser('~'), 'Downloads', 'iPhone Transfer')
 VIDEO_PREVIEW_MAX_BYTES = 250_000_000  # see fetch_video_frame_bytes for why this exists
+TRANSFER_IO_TIMEOUT = 12  # seconds for one phone request, independent of file size
+TRANSFER_RETRIES = 2
 
 ui_queue: 'queue.Queue' = queue.Queue()
 
@@ -216,38 +222,44 @@ async def pull_and_open(remote_path: str, local_dir: str, expected_size):
     open_file_external(local_path)
 
 
+class TransferConnectionLost(Exception):
+    """A phone request can be retried on a fresh connection."""
+
+
+async def transfer_io(request):
+    try:
+        return await asyncio.wait_for(request, timeout=TRANSFER_IO_TIMEOUT)
+    except (asyncio.TimeoutError, OSError, BadDevError, ConnectionFailedError,
+            ConnectionTerminatedError, DeviceNotFoundError, NoDeviceConnectedError) as error:
+        raise TransferConnectionLost from error
+    except AfcException as error:
+        if error.status in (AfcError.SERVICE_NOT_CONNECTED, AfcError.OP_TIMEOUT, AfcError.MUX_ERROR):
+            raise TransferConnectionLost from error
+        raise
+
+
+async def copy_chunks(afc, remote_path, target, size, cancel_event, advance):
+    offset = target.tell()
+    if offset == size or cancel_event.is_set():
+        return
+    handle = await transfer_io(afc.fopen(remote_path))
+    if offset:
+        await transfer_io(afc.fseek(handle, offset))
+    while offset < size and not cancel_event.is_set():
+        length = min(MAXIMUM_READ_SIZE, size - offset)
+        chunk = await transfer_io(afc.fread(handle, length))
+        if len(chunk) != length:
+            raise OSError(f'{local_name_for(remote_path)} ended early. Rescan and try again.')
+        target.write(chunk)
+        offset += len(chunk)
+        advance(len(chunk))
+    # On a read error the AFC session closes the handle. An extra CLOSE on the
+    # failed connection could wait for another response and hide the read error.
+    await transfer_io(afc.fclose(handle))
+
+
 async def pull_bulk(items, dest_dir: str, cancel_event: threading.Event):
-    """Explicit bulk transfer: a real, permanent copy (unlike the ephemeral single-open
-    cache) since the user asked for these files to land on their machine.
-
-    Files are transferred smallest-first regardless of the order they were selected in,
-    so quick wins land immediately and any large, slow file is always last - by the time
-    it's the only one running, everything else is already safe, and it's obvious which
-    file the wait is for (see `transfer_progress`'s file name + MB/s + ETA).
-
-    Chunked (4MB, matching the library's own internal read size) so cancellation is
-    checked between chunks, not just between files - responsive even mid-way through
-    a multi-GB video. Files at or under one chunk skip the fopen/fseek/fread/fclose
-    dance for a single get_file_contents() round trip instead - most of a typical
-    library (every photo, screenshot, short clip).
-
-    Per-file download is NOT parallelized, on real evidence: multiple concurrent
-    reads within one AFC session gained ~5% (37→39 MB/s); genuinely independent
-    sessions (separate lockdown connections, not just separate handles) were then
-    tested against an 11.26GB file and came out SLOWER (0.85-0.94x) than one
-    session, correctness confirmed via whole-file SHA256 either way. The USB
-    link/usbmuxd's single-channel-per-device scheduling is the real ceiling, not
-    anything client-side session or handle count can work around.
-
-    Each file is written to a
-    `.partial` name and only renamed to its final name once fully downloaded (atomic on
-    the same filesystem), so a crash, kill, or power loss never leaves a corrupt file
-    sitting under a name that looks complete - cancel or any abrupt death, the only thing
-    left behind is a `.partial`. Every file that finished before that stays untouched.
-    Filenames are folder-prefixed (see local_name_for) since iOS reuses IMG_#### across
-    DCIM/xxxAPPLE folders - without that, two different photos can collide and silently
-    overwrite (or, worse, false-skip) each other once more than one folder is involved.
-    """
+    """Copy smallest-first, using one AFC session at a time and atomic final names."""
     os.makedirs(dest_dir, exist_ok=True)
     items = sorted(items, key=lambda it: it[1] or 0)
     total_bytes = sum(size or 0 for _, size in items)
@@ -256,60 +268,69 @@ async def pull_bulk(items, dest_dir: str, cancel_event: threading.Event):
     interrupted_file = None
     start = time.monotonic()
 
-    async with afc_session() as (_, afc):
+    afc = serial = None
+    async with AsyncExitStack() as sessions:
         for index, (remote_path, size) in enumerate(items, start=1):
             if cancel_event.is_set():
                 break
-            size = size or 0
             name = local_name_for(remote_path)
             local_path = os.path.join(dest_dir, name)
-            partial_path = local_path + '.partial'
 
-            def report():
+            def advance(count):
+                nonlocal bytes_done
+                bytes_done += count
                 elapsed = time.monotonic() - start
                 rate = bytes_done / elapsed if elapsed > 0 else 0
                 eta = (total_bytes - bytes_done) / rate if rate > 0 else None
                 ui_queue.put(('transfer_progress', (index, len(items), name, bytes_done, total_bytes, rate, eta)))
 
             if os.path.exists(local_path) and os.path.getsize(local_path) == size:
-                bytes_done += size
                 completed.append(remote_path)
-                report()
+                advance(size)
                 continue
 
-            if size <= MAXIMUM_READ_SIZE:
-                # one round trip beats fopen+fseek+fread+fclose for anything that
-                # already fits in a single chunk - and it's most of a typical library
-                # (every photo, screenshot, short clip), so this isn't a rare case
-                if cancel_event.is_set():
-                    break
-                with open(partial_path, 'wb') as f:
-                    f.write(await afc.get_file_contents(remote_path))
-                bytes_done += size
-                report()
-            else:
-                handle = await afc.fopen(remote_path)
-                cancelled_mid_file = False
-                try:
-                    with open(partial_path, 'wb') as f:
-                        for offset in range(0, size, MAXIMUM_READ_SIZE):
+            partial = tempfile.NamedTemporaryFile(dir=dest_dir, suffix='.partial', delete=False)
+            identity = None
+            try:
+                with partial:
+                    for attempt in range(TRANSFER_RETRIES + 1):
+                        try:
+                            if afc is None:
+                                lockdown, afc = await transfer_io(sessions.enter_async_context(afc_session(serial)))
+                                serial = lockdown.identifier
+                            info = await transfer_io(afc.stat(remote_path))
+                            current = (info['st_size'], info.get('st_mtime'), info.get('st_birthtime'))
+                            if size is None:
+                                size = current[0]
+                                total_bytes += size
+                            if size != current[0] or (identity is not None and identity != current):
+                                raise OSError(f'{name} changed on the iPhone. Rescan and try again.')
+                            identity = current
+                            await copy_chunks(afc, remote_path, partial, size, cancel_event, advance)
+                            break
+                        except TransferConnectionLost as error:
+                            await sessions.aclose()
+                            afc = None
                             if cancel_event.is_set():
-                                cancelled_mid_file = True
                                 break
-                            chunk = await afc.fread(handle, min(MAXIMUM_READ_SIZE, size - offset))
-                            f.write(chunk)
-                            bytes_done += len(chunk)
-                            report()
-                finally:
-                    await afc.fclose(handle)
-
-                if cancelled_mid_file:
-                    os.remove(partial_path)
+                            if attempt == TRANSFER_RETRIES:
+                                raise OSError(f'Lost the iPhone connection while copying {name}. '
+                                              'Check the cable and try again.') from error
+                            ui_queue.put(('transfer_retry', name))
+                            await asyncio.sleep(0.25)
+                            if cancel_event.is_set():
+                                break
+                    copied = partial.tell()
+                if copied != size:
                     interrupted_file = name
                     break
-
-            os.replace(partial_path, local_path)
-            completed.append(remote_path)
+                os.replace(partial.name, local_path)
+                completed.append(remote_path)
+                if size == 0:
+                    advance(0)
+            finally:
+                with suppress(FileNotFoundError):
+                    os.remove(partial.name)
 
     return {
         'dest_dir': dest_dir,
@@ -332,6 +353,7 @@ class App:
         self.open_tempdir = tempfile.TemporaryDirectory(prefix='iphone_viewer_', ignore_cleanup_errors=True)
         self.transfer_dest = TRANSFER_DEST_DIR
         self.cancel_event = None
+        self.transfer_future = None
 
         root.title('iPhone Recent Files')
         root.geometry('980x460')
@@ -529,8 +551,11 @@ class App:
         self.cancel_btn.configure(state=tk.NORMAL)
         self.progress['value'] = 0
         self.status_var.set(f'Transferring 0/{len(items)}...')
-        fut = asyncio.run_coroutine_threadsafe(pull_bulk(items, self.transfer_dest, self.cancel_event), self.loop)
-        fut.add_done_callback(lambda f: ui_queue.put(('transfer_complete', f)))
+        # Keep the task alive even if the phone's connection stops owning its waiter.
+        self.transfer_future = asyncio.run_coroutine_threadsafe(
+            pull_bulk(items, self.transfer_dest, self.cancel_event), self.loop
+        )
+        self.transfer_future.add_done_callback(lambda f: ui_queue.put(('transfer_complete', f)))
 
     def cancel_transfer(self):
         if self.cancel_event is not None:
@@ -579,12 +604,15 @@ class App:
                         f'{bytes_done / 1_000_000:.0f} / {total_bytes / 1_000_000:.0f} MB '
                         f'({pct:.0f}%) - {rate / 1_000_000:.1f} MB/s{eta_str}'
                     )
+                elif kind == 'transfer_retry':
+                    self.status_var.set(f'Phone connection interrupted. Reconnecting to finish {payload}...')
                 elif kind == 'transfer_complete':
                     fut = payload
                     self.cancel_btn.configure(state=tk.DISABLED)
                     self.transfer_btn.configure(state=tk.NORMAL)
                     self.change_dest_btn.configure(state=tk.NORMAL)
                     self.cancel_event = None
+                    self.transfer_future = None
                     try:
                         result = fut.result()
                         n = len(result['completed'])

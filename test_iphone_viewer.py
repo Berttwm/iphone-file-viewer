@@ -4,6 +4,7 @@ Run:  python test_iphone_viewer.py
 The integration test auto-skips if no Apple device is attached over USB.
 """
 import asyncio
+import gc
 import io
 import os
 import queue
@@ -13,7 +14,11 @@ import time
 import tkinter as tk
 import unittest
 import unittest.mock
+import weakref
+from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
 
 import iphone_viewer
 from iphone_viewer import (
@@ -114,6 +119,51 @@ class AppTransferSelectionTest(unittest.TestCase):
         selected_paths = {p for p, _ in captured['items']}
         self.assertEqual(selected_paths, {'/DCIM/150APPLE/IMG_0001.JPG', '/DCIM/150APPLE/IMG_0003.JPG'})
 
+    def test_pending_transfer_is_kept_alive_until_completion(self):
+        started = threading.Event()
+        collected = threading.Event()
+        finished = threading.Event()
+        waiters = []
+
+        async def stalled_pull(items, dest_dir, cancel_event):
+            # No external object owns this waiter, as when a USB request is abandoned.
+            waiter = asyncio.get_running_loop().create_future()
+            waiters.append(weakref.ref(waiter))
+            started.set()
+            await waiter
+            finished.set()
+            return {'dest_dir': dest_dir, 'completed': [], 'cancelled': False, 'interrupted_file': None}
+
+        def collect():
+            gc.collect()
+            collected.set()
+
+        loop = asyncio.new_event_loop()
+        loop.set_exception_handler(lambda _loop, _context: None)
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        root = tk.Tk()
+        root.withdraw()
+        app = iphone_viewer.App(root, loop, {'folder_count': 2})
+        try:
+            with unittest.mock.patch.object(iphone_viewer, 'pull_bulk', stalled_pull), \
+                 unittest.mock.patch.object(iphone_viewer, 'ui_queue', queue.Queue()):
+                app.populate([('/DCIM/100APPLE/IMG_0001.JPG', datetime.now(), 1000)])
+                app.tree.selection_set(app.tree.get_children()[0])
+                app.transfer_selected()
+                self.assertTrue(started.wait(2))
+                loop.call_soon_threadsafe(collect)
+                self.assertTrue(collected.wait(2))
+                waiter = waiters[0]()
+                self.assertIsNotNone(waiter, 'the app discarded its active transfer')
+                loop.call_soon_threadsafe(waiter.set_result, None)
+                self.assertTrue(finished.wait(2))
+        finally:
+            app.on_close()
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
     def test_transfer_selected_refuses_to_start_a_second_overlapping_transfer(self):
         """The bug a stray click could otherwise cause: starting a second transfer
         while one is running would silently orphan the first one's cancel_event."""
@@ -154,6 +204,48 @@ class AppTransferSelectionTest(unittest.TestCase):
 
 def _device_attached() -> bool:
     return len(asyncio.run(list_devices())) > 0
+
+
+class TransferRecoveryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_chunk_response_reconnects_and_resumes(self):
+        prefix = b'a' * MAXIMUM_READ_SIZE
+        tail = b'end'
+        remote = '/DCIM/100APPLE/IMG_0001.MOV'
+        size = len(prefix) + len(tail)
+        phone = SimpleNamespace(identifier='test-phone')
+        serials = []
+
+        async def first_read(*_):
+            if first.fread.await_count == 1:
+                return prefix
+            return await asyncio.get_running_loop().create_future()
+
+        first = unittest.mock.AsyncMock()
+        first.fread.side_effect = first_read
+        second = unittest.mock.AsyncMock()
+        second.fread.return_value = tail
+        for afc in (first, second):
+            afc.fopen.return_value = 1
+            afc.stat.return_value = {'st_size': size, 'st_mtime': datetime(2026, 1, 1)}
+
+        @asynccontextmanager
+        async def sessions(serial=None):
+            serials.append(serial)
+            yield phone, first if len(serials) == 1 else second
+
+        with tempfile.TemporaryDirectory() as dest_dir, \
+             unittest.mock.patch.object(iphone_viewer, 'afc_session', sessions), \
+             unittest.mock.patch.object(iphone_viewer, 'ui_queue', queue.Queue()), \
+             unittest.mock.patch.object(iphone_viewer, 'TRANSFER_IO_TIMEOUT', 0.05, create=True):
+            result = await asyncio.wait_for(pull_bulk([(remote, size)], dest_dir, threading.Event()), 2)
+            dest = Path(dest_dir) / local_name_for(remote)
+            self.assertEqual(dest.read_bytes(), prefix + tail)
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+        self.assertEqual(result['completed'], [remote])
+        self.assertEqual(serials, [None, 'test-phone'])
+        first.fclose.assert_not_awaited()
+        second.fseek.assert_awaited_once_with(1, len(prefix))
 
 
 @unittest.skipUnless(_device_attached(), 'no Apple device attached over USB')
@@ -257,13 +349,11 @@ class AfcIntegrationTest(unittest.TestCase):
             self.assertEqual(os.listdir(dest_dir), [])
 
     def test_cancel_after_first_file_keeps_it_and_skips_the_rest(self):
-        """Real seam, no sleep-based timing: races the actual ui_queue progress messages
-        pull_bulk emits. File 1 must be <=4MB (the one-shot get_file_contents path, so
-        it's guaranteed to land atomically before any cancellation check can interrupt
-        it) and file 2 must be well over one chunk (so it has many internal await
-        points - chunk-sized files now complete in a single await, which left too
-        little real wall-clock time for a fixed-size file 2 to reliably still be
-        mid-download when cancel_event.set() lands; a large file 2 removes that race)."""
+        """Cancel on the final progress update of the first, single-chunk file.
+
+        Its complete bytes must land atomically even if Cancel arrives before
+        the remote handle closes. The next file must never be finalized.
+        """
         async def run(dest_dir):
             async with iphone_viewer.afc_session() as (_, afc):
                 files = await scan_recent(afc, folder_count=1)
@@ -286,7 +376,7 @@ class AfcIntegrationTest(unittest.TestCase):
                     await asyncio.sleep(0.005)
                     continue
                 if kind == 'transfer_progress' and payload[0] == 1:
-                    cancel_event.set()  # file 1 (one-shot, <=4MB) is already fully written by now
+                    cancel_event.set()  # file 1 is already fully written
                     break
             return await task, items
 

@@ -4,7 +4,7 @@
 ; Build the exe first (PyInstaller --onefile --windowed), then compile this.
 
 #define MyAppName "iPhone Recent Files"
-#define MyAppVersion "1.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "Berttwm"
 #define MyAppURL "https://github.com/Berttwm/iphone-file-viewer"
 #define MyAppExeName "iPhone Recent Files.exe"

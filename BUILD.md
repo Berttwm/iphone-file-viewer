@@ -26,6 +26,8 @@ This is the loop for "change the code, see it on the desktop app": edit
 release - that's a separate, deliberate step (see below) since not every
 local rebuild should go out to other people.
 
+Add `-BuildOnly` to produce the EXE and installer without reinstalling the app.
+
 ## Build (what the script above actually runs)
 
 ```bash
@@ -73,14 +75,15 @@ forever, a release asset doesn't).
 
 Local rebuilds via the script above only update your own desktop app. To
 also update what other people download from
-[Releases](https://github.com/Berttwm/iphone-file-viewer/releases):
+[Releases](https://github.com/Berttwm/iphone-file-viewer/releases), bump
+`AppVersion`, test the build, and publish a matching version from the tested
+commit. For example:
 
 ```bash
-gh release upload v1.0.0 "Output/iPhone-Recent-Files-Setup.exe" --clobber
+gh release create v1.0.1 "Output/iPhone-Recent-Files-Setup.exe" --target <commit> --title "v1.0.1" --notes-file <release-notes>
 ```
 
-(`--clobber` replaces the existing asset. Bump the tag/`AppVersion` in
-`installer.iss` first if this is a real version bump rather than a quick fix.)
+Use a new version so people can still download an earlier installer if needed.
 
 ## What's verified, what isn't
 
