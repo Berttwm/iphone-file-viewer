@@ -14,11 +14,12 @@ import tempfile
 import threading
 import time
 import tkinter as tk
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime
 from itertools import islice
 from tkinter import filedialog, messagebox, ttk
+from typing import NamedTuple
 
 import av
 from PIL import Image, ImageOps, ImageTk
@@ -44,6 +45,9 @@ PREVIEW_DELAY_MS = 100
 PREVIEW_TIMEOUT = 6  # seconds for a cover or photo preview
 PREVIEW_CACHE_SIZE = 32
 VIDEO_PREVIEW_READ_LIMIT = 32 * 1024**2
+MOTION_SECONDS = 1.25
+MOTION_FPS = 8
+MOTION_START_MS = 1000
 TRANSFER_DEST_DIR = os.path.join(os.path.expanduser('~'), 'Downloads', 'iPhone Transfer')
 TRANSFER_IO_TIMEOUT = 12  # seconds for one phone request, independent of file size
 TRANSFER_RETRIES = 2
@@ -251,30 +255,81 @@ class PhoneVideo:
             pending.cancel()
 
 
-def video_thumbnail(source):
+class VideoCover(NamedTuple):
+    image: Image.Image
+    duration: float | None
+
+
+def open_preview_video(source):
     # MOV/MP4 already index their tracks. Keep additional stream probing brief.
-    with av.open(source, format='mov', buffer_size=128 * 1024, options={
+    return av.open(source, format='mov', buffer_size=128 * 1024, options={
         'enable_drefs': '0', 'probesize': '131072', 'analyzeduration': '100000', 'fpsprobesize': '0',
-    }) as container:
-        stream = next(iter(container.streams.video), None)
-        if stream is None:
-            raise ValueError('The file contains no video')
+    })
+
+
+def preview_video_stream(container):
+    stream = next(iter(container.streams.video), None)
+    if stream is None:
+        raise ValueError('The file contains no video')
+    return stream
+
+
+def video_frame_image(frame):
+    scale = min(1, PREVIEW_MAX_PX / max(frame.width, frame.height))
+    image = frame.to_image(width=max(1, round(frame.width * scale)), height=max(1, round(frame.height * scale)))
+    if frame.rotation:
+        image = image.rotate(frame.rotation, expand=True)
+        image.thumbnail((PREVIEW_MAX_PX, PREVIEW_MAX_PX))
+    return image
+
+
+def video_thumbnail(source):
+    with open_preview_video(source) as container:
+        stream = preview_video_stream(container)
+        if container.duration is not None and container.duration > 0:
+            duration = container.duration / av.time_base
+        elif stream.duration is not None and stream.duration > 0 and stream.time_base:
+            duration = float(stream.duration * stream.time_base)
+        else:
+            duration = None
         stream.codec_context.thread_count = 1
         cover = None
         for frame in islice(container.decode(stream), 4):
-            scale = min(1, PREVIEW_MAX_PX / max(frame.width, frame.height))
-            image = frame.to_image(width=max(1, round(frame.width * scale)), height=max(1, round(frame.height * scale)))
-            if frame.rotation:
-                image = image.rotate(frame.rotation, expand=True)
-                image.thumbnail((PREVIEW_MAX_PX, PREVIEW_MAX_PX))
+            image = video_frame_image(frame)
             if cover is None:
                 cover = image
             # Some edited clips start with one or two black frames.
             if max(high for _, high in image.getextrema()) >= 9:
-                return image
+                return VideoCover(image, duration)
         if cover is None:
             raise ValueError('The file contains no readable frame')
-        return cover
+        return VideoCover(cover, duration)
+
+
+def stream_motion_frames(source, emit):
+    with open_preview_video(source) as container:
+        stream = preview_video_stream(container)
+        for other in container.streams:
+            if other.index != stream.index:
+                other.discard = av.stream.Discard.all
+        stream.codec_context.thread_count = min(6, os.cpu_count() or 1)
+        stream.codec_context.thread_type = 'AUTO'
+        rate = float(stream.average_rate or 30)
+        start = None
+        last_slot = -1
+        for index, frame in enumerate(container.decode(stream)):
+            if source.stopping.is_set():
+                break
+            timestamp = frame.time if frame.time is not None else index / rate
+            if start is None:
+                start = timestamp
+            elapsed = timestamp - start
+            if elapsed >= MOTION_SECONDS:
+                break
+            slot = int(elapsed * MOTION_FPS)
+            if slot > last_slot:
+                emit(slot, video_frame_image(frame))
+                last_slot = slot
 
 
 def photo_thumbnail(data):
@@ -296,13 +351,27 @@ async def decode_preview(decode, source, stop=None):
         raise
 
 
-async def fetch_video_preview(remote_path: str, size: int | None) -> Image.Image:
-    """Decode one cover frame with random reads. The session owns the remote handle."""
+async def read_video_preview(remote_path, size, decode):
+    """Decode from seekable reads. The session owns the remote handle."""
     async with afc_session() as (_, afc):
         if size is None:
             size = (await afc.stat(remote_path))['st_size']
         source = PhoneVideo(afc, await afc.fopen(remote_path), size)
-        return await decode_preview(video_thumbnail, source, source.stop)
+        return await decode_preview(decode, source, source.stop)
+
+
+async def fetch_video_preview(remote_path: str, size: int | None) -> VideoCover:
+    return await read_video_preview(remote_path, size, video_thumbnail)
+
+
+def video_duration_label(duration):
+    if duration is None:
+        return 'Video'
+    minutes, seconds = divmod(round(duration), 60)
+    if minutes >= 60:
+        hours, minutes = divmod(minutes, 60)
+        return f'Video · {hours}:{minutes:02d}:{seconds:02d}'
+    return f'Video · {minutes}:{seconds:02d}'
 
 
 async def pull_and_open(remote_path: str, local_dir: str, expected_size):
@@ -447,6 +516,11 @@ class App:
         self.preview_lock = asyncio.Lock()
         self.preview_cache = OrderedDict()
         self.current_preview_image = None  # keep a ref so Tk doesn't GC it
+        self.motion_token = None
+        self.motion_future = None
+        self.motion_timer = None
+        self.motion_started = None
+        self.motion_frames = deque()
         self.open_tempdir = tempfile.TemporaryDirectory(prefix='iphone_viewer_', ignore_cleanup_errors=True)
         self.transfer_dest = TRANSFER_DEST_DIR
         self.cancel_event = None
@@ -502,6 +576,11 @@ class App:
         self.preview_label = ttk.Label(preview_frame, anchor=tk.CENTER, justify=tk.CENTER,
                                         wraplength=PREVIEW_MAX_PX)
         self.preview_label.pack(fill=tk.BOTH, expand=True)
+        self.video_controls = ttk.Frame(preview_frame)
+        self.video_badge = tk.Label(self.video_controls, background='#252b33', foreground='white', padx=8, pady=4)
+        self.video_badge.pack(side=tk.LEFT, padx=(0, 4))
+        self.play_button = ttk.Button(self.video_controls, text='Play preview', command=self.toggle_motion)
+        self.play_button.pack(side=tk.LEFT)
 
         ttk.Label(
             root,
@@ -560,21 +639,25 @@ class App:
         if key is None:
             self.show_text_preview('')
             return
-        image = self.preview_cache.get(key)
-        if image is not None:
+        preview = self.preview_cache.get(key)
+        if preview is not None:
             self.preview_cache.move_to_end(key)
-            self.show_image_preview(image)
+            self.show_preview(preview)
             return
         ext = os.path.splitext(path)[1].lower()
         if ext == '.aae':
             self.show_text_preview(f'{os.path.basename(path)}\n\nPhoto edits file. Select the matching photo to preview.')
         elif ext in IMAGE_EXT or ext in VIDEO_EXT:
             self.show_text_preview(self.preview_message(key, 'Loading preview…'))
+            if ext in VIDEO_EXT:
+                self.show_video_controls(None, ready=False)
             self.preview_timer = self.root.after(PREVIEW_DELAY_MS, self.start_preview, key)
         else:
             self.show_text_preview(os.path.basename(path))
 
     def stop_preview(self):
+        self.stop_motion()
+        self.video_controls.place_forget()
         if self.preview_timer is not None:
             self.root.after_cancel(self.preview_timer)
             self.preview_timer = None
@@ -603,22 +686,116 @@ class App:
             return  # a newer selection owns the preview pane
         self.preview_future = None
         try:
-            image = future.result()
+            preview = future.result()
         except asyncio.TimeoutError:
             self.show_text_preview(self.preview_message(key, 'Preview timed out. Double-click to open.'))
         except Exception:
             self.show_text_preview(self.preview_message(key, 'Could not read the preview. Double-click to open.'))
         else:
-            self.preview_cache[key] = image
+            self.preview_cache[key] = preview
             if len(self.preview_cache) > PREVIEW_CACHE_SIZE:
                 self.preview_cache.popitem(last=False)
-            self.show_image_preview(image)
+            self.show_preview(preview)
 
     @staticmethod
     def preview_message(key, message):
         path, size, _ = key
         size_text = f'\n{size / 1_000_000:.1f} MB' if size else ''
         return f'{icon_for(path)}\n{os.path.basename(path)}{size_text}\n\n{message}'
+
+    def show_video_controls(self, duration, ready):
+        self.video_badge.configure(text=video_duration_label(duration))
+        self.play_button.configure(state=tk.NORMAL if ready and self.cancel_event is None else tk.DISABLED)
+        self.video_controls.place(relx=1, rely=1, x=-6, y=-6, anchor=tk.SE)
+
+    def show_preview(self, preview):
+        if isinstance(preview, VideoCover):
+            self.show_video_controls(preview.duration, ready=True)
+            self.show_image_preview(preview.image)
+        else:
+            self.show_image_preview(preview)
+
+    def toggle_motion(self):
+        if self.motion_token is not None:
+            self.stop_motion(restore=True)
+            return
+        cover = self.preview_cache.get(self.preview_key)
+        if not isinstance(cover, VideoCover) or self.cancel_event is not None:
+            return
+        path, size, _ = self.preview_key
+        token = self.motion_token = object()
+        self.play_button.configure(text='Stop preview')
+
+        def emit(slot, image):
+            ui_queue.put(('motion_frame', (token, slot, image)))
+
+        async def play():
+            async with self.preview_lock:
+                return await asyncio.wait_for(
+                    read_video_preview(path, size, lambda source: stream_motion_frames(source, emit)),
+                    timeout=PREVIEW_TIMEOUT,
+                )
+
+        self.motion_future = asyncio.run_coroutine_threadsafe(play(), self.loop)
+        self.motion_future.add_done_callback(lambda future: ui_queue.put(('motion_finished', (token, future))))
+        self.motion_timer = self.root.after(MOTION_START_MS, self.motion_unavailable)
+
+    def stop_motion(self, restore=False):
+        if self.motion_token is None:
+            return
+        self.motion_token = None
+        if self.motion_timer is not None:
+            self.root.after_cancel(self.motion_timer)
+            self.motion_timer = None
+        if self.motion_future is not None:
+            self.motion_future.cancel()
+            self.motion_future = None
+        self.motion_frames.clear()
+        self.motion_started = None
+        self.play_button.configure(text='Play preview')
+        if restore:
+            self.show_preview(self.preview_cache[self.preview_key])
+
+    def motion_unavailable(self):
+        self.stop_motion(restore=True)
+        self.status_var.set('Short preview unavailable for this video.')
+
+    def receive_motion_frame(self, token, slot, image):
+        if token is not self.motion_token:
+            return
+        self.motion_frames.append((slot, image))
+        if self.motion_started is None and len(self.motion_frames) >= 2:
+            self.root.after_cancel(self.motion_timer)
+            # The cover is already on screen. Show the first moving frame as soon as it is ready.
+            self.motion_started = time.monotonic() - self.motion_frames[1][0] / MOTION_FPS
+            self.advance_motion()
+
+    def advance_motion(self):
+        self.motion_timer = None
+        elapsed = time.monotonic() - self.motion_started
+        if elapsed >= MOTION_SECONDS:
+            self.stop_motion(restore=True)
+            return
+        image = None
+        while self.motion_frames and self.motion_frames[0][0] <= elapsed * MOTION_FPS:
+            slot, frame = self.motion_frames.popleft()
+            if slot:
+                image = frame
+        if image is not None:
+            self.show_image_preview(image)
+        self.motion_timer = self.root.after(25, self.advance_motion)
+
+    def finish_motion(self, token, future):
+        if token is not self.motion_token:
+            return
+        self.motion_future = None
+        try:
+            future.result()
+        except Exception:
+            self.motion_unavailable()
+        else:
+            if self.motion_started is None:
+                self.motion_unavailable()
 
     def show_image_preview(self, image):
         photo = ImageTk.PhotoImage(image)
@@ -660,10 +837,12 @@ class App:
         if not sel:
             self.status_var.set('No files selected - ctrl/shift-click rows first.')
             return
+        self.stop_motion(restore=True)
         items = [(self.row_to_remote[i], self.row_to_size[i]) for i in sel if i in self.row_to_remote]
         self.cancel_event = threading.Event()
         self.transfer_btn.configure(state=tk.DISABLED)
         self.change_dest_btn.configure(state=tk.DISABLED)
+        self.play_button.configure(state=tk.DISABLED)
         self.cancel_btn.configure(state=tk.NORMAL)
         self.progress['value'] = 0
         self.status_var.set(f'Transferring 0/{len(items)}...')
@@ -717,6 +896,10 @@ class App:
                     self.status_var.set(f'Error: {payload}')
                 elif kind == 'preview':
                     self.finish_preview(*payload)
+                elif kind == 'motion_frame':
+                    self.receive_motion_frame(*payload)
+                elif kind == 'motion_finished':
+                    self.finish_motion(*payload)
                 elif kind == 'transfer_progress':
                     index, total, name, bytes_done, total_bytes, rate, eta = payload
                     pct = (bytes_done / total_bytes * 100) if total_bytes else 100
@@ -735,6 +918,8 @@ class App:
                     self.transfer_btn.configure(state=tk.NORMAL)
                     self.change_dest_btn.configure(state=tk.NORMAL)
                     self.cancel_event = None
+                    if isinstance(self.preview_cache.get(self.preview_key), VideoCover):
+                        self.play_button.configure(state=tk.NORMAL)
                     self.transfer_future = None
                     try:
                         result = fut.result()

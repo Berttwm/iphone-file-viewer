@@ -37,6 +37,13 @@ movie and spawned a console program, which caused the Windows window flash.
 Movie size can vary freely. Each video preview has a 32 MiB read budget and
 an active preview has a six-second deadline.
 
+The video badge reads the duration from the movie metadata in that same
+decode. It shows the time to the nearest whole second. The optional motion
+preview starts once two samples are ready and shows about one second of muted
+video. It decodes only the video track and samples up to eight frames per
+second. The app falls back to the cover if the motion preview cannot start
+within one second, and cancels it when the selection changes or a transfer starts.
+
 The pane shows file details immediately. A 100 ms delay lets a sequence of
 clicks settle before reading the phone. A new selection cancels the older
 request and only the current result reaches the pane. Decoding runs off the

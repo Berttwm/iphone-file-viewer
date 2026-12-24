@@ -203,6 +203,11 @@ class AppTransferSelectionTest(unittest.TestCase):
 
 
 class AppPreviewSelectionTest(unittest.TestCase):
+    def test_video_duration_label_uses_whole_seconds(self):
+        self.assertEqual(iphone_viewer.video_duration_label(20.173), 'Video · 0:20')
+        self.assertEqual(iphone_viewer.video_duration_label(3723.21), 'Video · 1:02:03')
+        self.assertEqual(iphone_viewer.video_duration_label(None), 'Video')
+
     def test_large_video_selection_cancels_stale_work_and_reuses_the_frame(self):
         first = '/DCIM/100APPLE/IMG_0100.MOV'
         last = '/DCIM/100APPLE/IMG_0101.MP4'
@@ -216,7 +221,7 @@ class AppPreviewSelectionTest(unittest.TestCase):
                     await asyncio.get_running_loop().create_future()
                 finally:
                     cancelled.set()
-            return Image.new('RGB', (36, 24))
+            return iphone_viewer.VideoCover(Image.new('RGB', (36, 24)), 2915.463)
 
         def wait_for(check):
             deadline = time.monotonic() + 2
@@ -244,6 +249,8 @@ class AppPreviewSelectionTest(unittest.TestCase):
                 wait_for(lambda: app.current_preview_image is not None)
                 self.assertEqual(calls, [(last, 9_000_000_000)])
                 self.assertEqual(set(app.tree.selection()), {first_row, last_row})
+                self.assertEqual(app.video_badge.cget('text'), 'Video · 48:35')
+                self.assertEqual(str(app.play_button['state']), 'normal')
 
                 app.tree.selection_set(first_row)
                 app.on_select(None)
@@ -345,11 +352,11 @@ class AfcIntegrationTest(unittest.TestCase):
 
         with unittest.mock.patch.object(asyncio, 'create_subprocess_exec', side_effect=AssertionError), \
              unittest.mock.patch.object(iphone_viewer.AfcService, 'pull', side_effect=AssertionError):
-            image = asyncio.run(run())
-        if image is None:
+            cover = asyncio.run(run())
+        if cover is None:
             self.skipTest('no video in the newest 2 folders')
-        self.assertGreater(min(image.size), 0)
-        self.assertLessEqual(max(image.size), iphone_viewer.PREVIEW_MAX_PX)
+        self.assertGreater(min(cover.image.size), 0)
+        self.assertLessEqual(max(cover.image.size), iphone_viewer.PREVIEW_MAX_PX)
 
     def test_pull_bulk_transfers_all_selected_files(self):
         async def run(dest_dir):
