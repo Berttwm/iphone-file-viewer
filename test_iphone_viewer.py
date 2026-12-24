@@ -204,9 +204,9 @@ class AppTransferSelectionTest(unittest.TestCase):
 
 class AppPreviewSelectionTest(unittest.TestCase):
     def test_video_duration_label_uses_whole_seconds(self):
-        self.assertEqual(iphone_viewer.video_duration_label(20.173), 'Video · 0:20')
-        self.assertEqual(iphone_viewer.video_duration_label(3723.21), 'Video · 1:02:03')
-        self.assertEqual(iphone_viewer.video_duration_label(None), 'Video')
+        self.assertEqual(iphone_viewer.video_duration_label(20.173), '0:20')
+        self.assertEqual(iphone_viewer.video_duration_label(3723.21), '1:02:03')
+        self.assertEqual(iphone_viewer.video_duration_label(None), '')
 
     def test_large_video_selection_cancels_stale_work_and_reuses_the_frame(self):
         first = '/DCIM/100APPLE/IMG_0100.MOV'
@@ -246,11 +246,21 @@ class AppPreviewSelectionTest(unittest.TestCase):
                 app.tree.selection_add(last_row)
                 app.tree.focus(last_row)
                 app.on_select(None)
+                self.assertFalse(app.play_button.place_info())
                 wait_for(lambda: app.current_preview_image is not None)
                 self.assertEqual(calls, [(last, 9_000_000_000)])
                 self.assertEqual(set(app.tree.selection()), {first_row, last_row})
-                self.assertEqual(app.video_badge.cget('text'), 'Video · 48:35')
+                self.assertEqual(app.video_duration.cget('text'), '48:35')
+                self.assertEqual(app.video_duration.pack_info()['side'], tk.BOTTOM)
+                self.assertEqual(float(app.play_button.place_info()['relx']), 0.5)
+                self.assertEqual(float(app.play_button.place_info()['rely']), 0.5)
                 self.assertEqual(str(app.play_button['state']), 'normal')
+                self.assertEqual(app.play_button['cursor'], 'hand2')
+                normal_color = app.play_button['background']
+                app.highlight_play_button(True)
+                self.assertNotEqual(app.play_button['background'], normal_color)
+                app.highlight_play_button(False)
+                self.assertEqual(app.play_button['background'], normal_color)
 
                 app.tree.selection_set(first_row)
                 app.on_select(None)

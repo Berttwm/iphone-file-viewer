@@ -47,9 +47,9 @@ Waiting for device...  →  Connecting to <serial>...  →  Connected: <name> - 
 
 **2. Click a photo or video to preview it.** A click shows the file details,
 then the photo or a video cover frame. Even large videos can show a cover by
-reading just the parts needed for that frame. Video covers show the running
-time, and **Play preview** plays a short muted clip. Recent previews open
-immediately when you click them again. Previews stay in memory.
+reading just the parts needed for that frame. Click the play icon on a video
+cover for a short muted clip. The full running time is below the cover. Recent
+previews open immediately when you click them again. Previews stay in memory.
 
 ![Preview pane](docs/screenshot-preview.png)
 

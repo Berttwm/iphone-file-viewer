@@ -48,6 +48,8 @@ VIDEO_PREVIEW_READ_LIMIT = 32 * 1024**2
 MOTION_SECONDS = 1.25
 MOTION_FPS = 8
 MOTION_START_MS = 1000
+PLAY_BUTTON_BG = '#172436'
+PLAY_BUTTON_HOVER = '#095BB6'
 TRANSFER_DEST_DIR = os.path.join(os.path.expanduser('~'), 'Downloads', 'iPhone Transfer')
 TRANSFER_IO_TIMEOUT = 12  # seconds for one phone request, independent of file size
 TRANSFER_RETRIES = 2
@@ -366,12 +368,12 @@ async def fetch_video_preview(remote_path: str, size: int | None) -> VideoCover:
 
 def video_duration_label(duration):
     if duration is None:
-        return 'Video'
+        return ''
     minutes, seconds = divmod(round(duration), 60)
     if minutes >= 60:
         hours, minutes = divmod(minutes, 60)
-        return f'Video · {hours}:{minutes:02d}:{seconds:02d}'
-    return f'Video · {minutes}:{seconds:02d}'
+        return f'{hours}:{minutes:02d}:{seconds:02d}'
+    return f'{minutes}:{seconds:02d}'
 
 
 async def pull_and_open(remote_path: str, local_dir: str, expected_size):
@@ -515,6 +517,7 @@ class App:
         self.preview_future = None
         self.preview_lock = asyncio.Lock()
         self.preview_cache = OrderedDict()
+        self.preview_bitmap = None
         self.current_preview_image = None  # keep a ref so Tk doesn't GC it
         self.motion_token = None
         self.motion_future = None
@@ -570,17 +573,26 @@ class App:
         self.tree.bind('<<TreeviewSelect>>', self.on_select)
         self.tree.bind('<Double-1>', self.on_double_click)
 
-        preview_frame = ttk.Frame(body, width=PREVIEW_MAX_PX + 20, padding=(10, 0))
-        preview_frame.pack(side=tk.LEFT, fill=tk.Y)
-        preview_frame.pack_propagate(False)
-        self.preview_label = ttk.Label(preview_frame, anchor=tk.CENTER, justify=tk.CENTER,
+        self.preview_pane = ttk.Frame(body, width=PREVIEW_MAX_PX)
+        self.preview_pane.pack(side=tk.LEFT, fill=tk.Y, padx=10)
+        self.preview_pane.pack_propagate(False)
+        preview_content = ttk.Frame(self.preview_pane)
+        preview_content.pack(expand=True)
+        self.preview_label = ttk.Label(preview_content, anchor=tk.CENTER, justify=tk.CENTER,
                                         wraplength=PREVIEW_MAX_PX)
         self.preview_label.pack(fill=tk.BOTH, expand=True)
-        self.video_controls = ttk.Frame(preview_frame)
-        self.video_badge = tk.Label(self.video_controls, background='#252b33', foreground='white', padx=8, pady=4)
-        self.video_badge.pack(side=tk.LEFT, padx=(0, 4))
-        self.play_button = ttk.Button(self.video_controls, text='Play preview', command=self.toggle_motion)
-        self.play_button.pack(side=tk.LEFT)
+        self.video_duration = ttk.Label(preview_content, padding=(0, 5, 0, 0))
+        self.play_button = tk.Button(
+            self.preview_label, text='▶', command=self.toggle_motion, font=('Segoe UI Symbol', 18),
+            background=PLAY_BUTTON_BG, activebackground=PLAY_BUTTON_HOVER,
+            foreground='white', activeforeground='white',
+            highlightthickness=2, highlightbackground='white', highlightcolor='#40A7FF',
+            borderwidth=0, padx=0, pady=0,
+        )
+        self.play_button.bind('<Enter>', lambda _: self.highlight_play_button(True))
+        self.play_button.bind('<Leave>', lambda _: self.highlight_play_button(False))
+        self.play_button.bind('<Return>', lambda _: self.play_button.invoke())
+        self.preview_pane.bind('<Configure>', lambda _: self.draw_preview_image())
 
         ttk.Label(
             root,
@@ -649,15 +661,15 @@ class App:
             self.show_text_preview(f'{os.path.basename(path)}\n\nPhoto edits file. Select the matching photo to preview.')
         elif ext in IMAGE_EXT or ext in VIDEO_EXT:
             self.show_text_preview(self.preview_message(key, 'Loading preview…'))
-            if ext in VIDEO_EXT:
-                self.show_video_controls(None, ready=False)
             self.preview_timer = self.root.after(PREVIEW_DELAY_MS, self.start_preview, key)
         else:
             self.show_text_preview(os.path.basename(path))
 
     def stop_preview(self):
         self.stop_motion()
-        self.video_controls.place_forget()
+        self.play_button.place_forget()
+        self.highlight_play_button(False)
+        self.video_duration.pack_forget()
         if self.preview_timer is not None:
             self.root.after_cancel(self.preview_timer)
             self.preview_timer = None
@@ -703,17 +715,24 @@ class App:
         size_text = f'\n{size / 1_000_000:.1f} MB' if size else ''
         return f'{icon_for(path)}\n{os.path.basename(path)}{size_text}\n\n{message}'
 
-    def show_video_controls(self, duration, ready):
-        self.video_badge.configure(text=video_duration_label(duration))
-        self.play_button.configure(state=tk.NORMAL if ready and self.cancel_event is None else tk.DISABLED)
-        self.video_controls.place(relx=1, rely=1, x=-6, y=-6, anchor=tk.SE)
+    def set_play_enabled(self, enabled):
+        self.play_button.configure(state=tk.NORMAL if enabled else tk.DISABLED, cursor='hand2' if enabled else '')
+        if not enabled:
+            self.highlight_play_button(False)
+
+    def highlight_play_button(self, hovered):
+        hovered = hovered and self.play_button.cget('state') != tk.DISABLED
+        self.play_button.configure(background=PLAY_BUTTON_HOVER if hovered else PLAY_BUTTON_BG)
 
     def show_preview(self, preview):
         if isinstance(preview, VideoCover):
-            self.show_video_controls(preview.duration, ready=True)
-            self.show_image_preview(preview.image)
-        else:
-            self.show_image_preview(preview)
+            if preview.duration is not None:
+                self.video_duration.configure(text=video_duration_label(preview.duration))
+                self.video_duration.pack(side=tk.BOTTOM, before=self.preview_label)
+            self.set_play_enabled(self.cancel_event is None)
+            self.play_button.place(relx=0.5, rely=0.5, anchor=tk.CENTER, width=48, height=48)
+            preview = preview.image
+        self.show_image_preview(preview)
 
     def toggle_motion(self):
         if self.motion_token is not None:
@@ -724,7 +743,7 @@ class App:
             return
         path, size, _ = self.preview_key
         token = self.motion_token = object()
-        self.play_button.configure(text='Stop preview')
+        self.play_button.configure(text='■')
 
         def emit(slot, image):
             ui_queue.put(('motion_frame', (token, slot, image)))
@@ -752,7 +771,7 @@ class App:
             self.motion_future = None
         self.motion_frames.clear()
         self.motion_started = None
-        self.play_button.configure(text='Play preview')
+        self.play_button.configure(text='▶')
         if restore:
             self.show_preview(self.preview_cache[self.preview_key])
 
@@ -798,11 +817,26 @@ class App:
                 self.motion_unavailable()
 
     def show_image_preview(self, image):
+        self.preview_bitmap = image
+        self.draw_preview_image()
+
+    def draw_preview_image(self):
+        image = self.preview_bitmap
+        if image is None:
+            return
+        width = self.preview_pane.winfo_width()
+        height = self.preview_pane.winfo_height()
+        if self.video_duration.winfo_manager():
+            height -= self.video_duration.winfo_reqheight()
+        if min(width, height) > 1 and (image.width > width or image.height > height):
+            image = image.copy()
+            image.thumbnail((width, height))
         photo = ImageTk.PhotoImage(image)
         self.current_preview_image = photo
         self.preview_label.configure(image=photo, text='')
 
     def show_text_preview(self, text: str):
+        self.preview_bitmap = None
         self.current_preview_image = None
         self.preview_label.configure(image='', text=text)
 
@@ -842,7 +876,7 @@ class App:
         self.cancel_event = threading.Event()
         self.transfer_btn.configure(state=tk.DISABLED)
         self.change_dest_btn.configure(state=tk.DISABLED)
-        self.play_button.configure(state=tk.DISABLED)
+        self.set_play_enabled(False)
         self.cancel_btn.configure(state=tk.NORMAL)
         self.progress['value'] = 0
         self.status_var.set(f'Transferring 0/{len(items)}...')
@@ -919,7 +953,7 @@ class App:
                     self.change_dest_btn.configure(state=tk.NORMAL)
                     self.cancel_event = None
                     if isinstance(self.preview_cache.get(self.preview_key), VideoCover):
-                        self.play_button.configure(state=tk.NORMAL)
+                        self.set_play_enabled(True)
                     self.transfer_future = None
                     try:
                         result = fut.result()
