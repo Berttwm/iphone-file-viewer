@@ -23,7 +23,7 @@ from types import SimpleNamespace
 import iphone_viewer
 from iphone_viewer import (
     fetch_preview_bytes,
-    fetch_video_frame_bytes,
+    fetch_video_preview,
     icon_for,
     local_name_for,
     pull_bulk,
@@ -202,6 +202,64 @@ class AppTransferSelectionTest(unittest.TestCase):
             thread.join(timeout=2)
 
 
+class AppPreviewSelectionTest(unittest.TestCase):
+    def test_large_video_selection_cancels_stale_work_and_reuses_the_frame(self):
+        first = '/DCIM/100APPLE/IMG_0100.MOV'
+        last = '/DCIM/100APPLE/IMG_0101.MP4'
+        calls = []
+        cancelled = threading.Event()
+
+        async def preview(path, size):
+            calls.append((path, size))
+            if path == first:
+                try:
+                    await asyncio.get_running_loop().create_future()
+                finally:
+                    cancelled.set()
+            return Image.new('RGB', (36, 24))
+
+        def wait_for(check):
+            deadline = time.monotonic() + 2
+            while not check() and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            self.assertTrue(check())
+
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        root = tk.Tk()
+        root.withdraw()
+        app = iphone_viewer.App(root, loop, {'folder_count': 2})
+        try:
+            with unittest.mock.patch.object(iphone_viewer, 'fetch_video_preview', preview), \
+                 unittest.mock.patch.object(iphone_viewer, 'ui_queue', queue.Queue()):
+                app.populate([(first, datetime.now(), 6_000_000_000), (last, datetime.now(), 9_000_000_000)])
+                first_row, last_row = app.tree.get_children()
+                app.tree.selection_set(first_row)
+                app.on_select(None)
+                app.tree.selection_add(last_row)
+                app.tree.focus(last_row)
+                app.on_select(None)
+                wait_for(lambda: app.current_preview_image is not None)
+                self.assertEqual(calls, [(last, 9_000_000_000)])
+                self.assertEqual(set(app.tree.selection()), {first_row, last_row})
+
+                app.tree.selection_set(first_row)
+                app.on_select(None)
+                wait_for(lambda: len(calls) == 2)
+                app.tree.selection_set(last_row)
+                app.on_select(None)
+                self.assertIsNotNone(app.current_preview_image)
+                wait_for(cancelled.is_set)
+                self.assertEqual(calls, [(last, 9_000_000_000), (first, 6_000_000_000)])
+        finally:
+            app.on_close()
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+
 def _device_attached() -> bool:
     return len(asyncio.run(list_devices())) > 0
 
@@ -274,24 +332,24 @@ class AfcIntegrationTest(unittest.TestCase):
         self.assertEqual(len(data), expected_size)
         self.assertTrue(io.BytesIO(data).read(4), 'fetched bytes should be non-empty and readable')
 
-    def test_fetch_video_frame_bytes_returns_decodable_jpeg(self):
-        async def run(local_dir):
+    def test_video_preview_reads_a_cover_without_a_subprocess_or_full_video_copy(self):
+        async def run():
             async with iphone_viewer.afc_session() as (_, afc):
                 files = await scan_recent(afc, folder_count=2)
             videos = [(p, s) for p, _, s in files
-                      if p.lower().endswith(('.mov', '.mp4')) and s and s < iphone_viewer.VIDEO_PREVIEW_MAX_BYTES]
+                      if p.lower().endswith(tuple(iphone_viewer.VIDEO_EXT)) and s]
             if not videos:
                 return None
-            remote_path, size = min(videos, key=lambda v: v[1])  # smallest, for a fast test
-            return await fetch_video_frame_bytes(remote_path, local_dir, size)
+            remote_path, size = max(videos, key=lambda v: v[1])
+            return await asyncio.wait_for(fetch_video_preview(remote_path, size), iphone_viewer.PREVIEW_TIMEOUT)
 
-        with tempfile.TemporaryDirectory() as local_dir:
-            data = asyncio.run(run(local_dir))
-            if data is None:
-                self.skipTest('no video under the preview size cap in the newest 2 folders')
-            img = Image.open(io.BytesIO(data))
-            self.assertGreater(img.width, 0)
-            self.assertGreater(img.height, 0)
+        with unittest.mock.patch.object(asyncio, 'create_subprocess_exec', side_effect=AssertionError), \
+             unittest.mock.patch.object(iphone_viewer.AfcService, 'pull', side_effect=AssertionError):
+            image = asyncio.run(run())
+        if image is None:
+            self.skipTest('no video in the newest 2 folders')
+        self.assertGreater(min(image.size), 0)
+        self.assertLessEqual(max(image.size), iphone_viewer.PREVIEW_MAX_PX)
 
     def test_pull_bulk_transfers_all_selected_files(self):
         async def run(dest_dir):

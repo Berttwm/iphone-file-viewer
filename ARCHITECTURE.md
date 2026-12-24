@@ -25,26 +25,23 @@ media actually lands); "Load older" expands that. Files are read via AFC's
 
 ## Preview
 
-**Photos**: `AfcService.get_file_contents()` reads bytes straight into
-memory and decodes them with Pillow (+ `pillow-heif` for HEIC). Nothing
-touches disk.
+**Photos** use Pillow and `pillow-heif` to decode a thumbnail in memory.
+This includes the AVIF and WebP files seen on the test iPhone. The preview
+recognizes `.AAE` files as instructions for editing a matching photo.
 
-**Video** (only under `VIDEO_PREVIEW_MAX_BYTES`, 250MB): downloads the full
-file, then asks `ffmpeg` for one frame. This can't stay memory-only —
-iPhone-recorded videos put their `moov` atom (the index ffmpeg needs first)
-at the *end* of the file, not the start, confirmed by testing a small
-prefix against a real 13.6GB video (`ffmpeg` reported "moov atom not
-found" at 5MB, 20MB, and 50MB prefixes). A from-scratch HTTP range-proxy was
-also built and tested — a tiny local server translating ffmpeg's byte-range
-HTTP requests into AFC `fseek`/`fread` calls, so only the needed bytes (tail
-for the index, then the relevant frame data) would transfer regardless of
-file size. It got real `ffmpeg` traffic working, but crashed into a runaway
-retry loop under real error conditions (hundreds of `socket.send() raised
-exception` before it was killed) — too fragile to trust for a preview
-thumbnail, so it was abandoned in favor of the simpler, already-proven
-full-download path with a size cap. Above the cap, or on any extraction
-failure (including no `ffmpeg` on `PATH`), the preview falls back to icon +
-metadata with the reason shown inline.
+**Video** covers use PyAV in the app process. Its seekable input reads the
+movie index and initial video packets directly over AFC, even if the index
+is at the end of a multi-gigabyte movie. The app keeps the original rotation
+and stores the scaled cover in memory. The previous preview copied the full
+movie and spawned a console program, which caused the Windows window flash.
+Movie size can vary freely. Each video preview has a 32 MiB read budget and
+an active preview has a six-second deadline.
+
+The pane shows file details immediately. A 100 ms delay lets a sequence of
+clicks settle before reading the phone. A new selection cancels the older
+request and only the current result reaches the pane. Decoding runs off the
+window thread, one preview at a time. A 32-thumbnail cache serves repeat
+selections and clears when the phone connection changes.
 
 ## Transfer (bulk, permanent copies)
 
@@ -171,8 +168,7 @@ mocking of the AFC protocol, since a hand-rolled mock would test the mock,
 not the code. Pure logic (`icon_for`, `local_name_for`) gets ordinary unit
 tests. Integration tests auto-skip (not fail) when no device is attached, or
 when the specific condition being tested doesn't naturally exist on the
-currently-scanned folders (e.g. no cross-folder filename collision, no video
-under the preview cap).
+currently-scanned folders (e.g. no cross-folder filename collision or no video).
 
 `AppTransferSelectionTest`
 drives the actual Tk `App` class (real Treeview, real `selection_add`/
@@ -188,3 +184,6 @@ The regression checks also force garbage collection while a Tk transfer is
 waiting and make one file read stop responding. They verify that the transfer
 task survives, the next session resumes at the correct offset, and the bytes
 on disk match the source.
+
+The preview checks use the largest video in the two scanned folders and
+exercise rapid selection, cancellation and cache reuse in the real Tk list.

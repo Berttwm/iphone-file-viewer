@@ -9,6 +9,7 @@ installers. macOS and Linux don't have an installer here; use the
 
 ```bash
 pip install pyinstaller
+pip install -r requirements.txt
 ```
 
 [Inno Setup](https://jrsoftware.org/isinfo.php) (free) - `winget install JRSoftware.InnoSetup`.
@@ -53,8 +54,8 @@ this was a real bug in the first build - the packaged exe's file/taskbar icon
 looked right, but its own window used Tk's default icon, because
 `set_window_icon()` was silently failing (caught, so the app still launched
 fine) rather than crashing loudly. Produces `dist/iPhone Recent Files.exe`
-(~95MB, everything bundled - Python runtime, Tk, Pillow, pymobiledevice3 and
-its dependencies).
+(~100MB, including Python, Tk, Pillow, the PyAV video decoder and
+pymobiledevice3).
 
 Then compile the installer:
 
@@ -80,7 +81,7 @@ also update what other people download from
 commit. For example:
 
 ```bash
-gh release create v1.0.1 "Output/iPhone-Recent-Files-Setup.exe" --target <commit> --title "v1.0.1" --notes-file <release-notes>
+gh release create v1.0.2 "Output/iPhone-Recent-Files-Setup.exe" --target <commit> --title "v1.0.2" --notes-file <release-notes>
 ```
 
 Use a new version so people can still download an earlier installer if needed.
@@ -89,6 +90,5 @@ Use a new version so people can still download an earlier installer if needed.
 
 Both the raw exe and the compiled installer were actually run end-to-end -
 not just built - launched from `dist/`, then from the installer's real
-install location, confirmed against a live iPhone. `ffmpeg` is a separate
-runtime dependency either way (not bundled); video frame preview needs it on
-`PATH` same as the source install.
+install location, confirmed against a live iPhone. Video covers use the
+bundled decoder.

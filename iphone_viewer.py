@@ -14,11 +14,14 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+from collections import OrderedDict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime
+from itertools import islice
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageTk
+import av
+from PIL import Image, ImageOps, ImageTk
 from pymobiledevice3.exceptions import (
     AfcException, BadDevError, ConnectionFailedError, ConnectionTerminatedError,
     DeviceNotFoundError, NoDeviceConnectedError,
@@ -34,11 +37,14 @@ except ImportError:
     pass  # HEIC preview just won't decode; everything else still works
 
 VIDEO_EXT = {'.mov', '.mp4'}
-IMAGE_EXT = {'.heic', '.jpg', '.jpeg', '.png'}
+IMAGE_EXT = {'.avif', '.heic', '.heif', '.jpg', '.jpeg', '.png', '.webp'}
 INITIAL_FOLDERS = 2  # newest N DCIM/xxxAPPLE folders scanned per connect/rescan
 PREVIEW_MAX_PX = 360
+PREVIEW_DELAY_MS = 100
+PREVIEW_TIMEOUT = 6  # seconds for a cover or photo preview
+PREVIEW_CACHE_SIZE = 32
+VIDEO_PREVIEW_READ_LIMIT = 32 * 1024**2
 TRANSFER_DEST_DIR = os.path.join(os.path.expanduser('~'), 'Downloads', 'iPhone Transfer')
-VIDEO_PREVIEW_MAX_BYTES = 250_000_000  # see fetch_video_frame_bytes for why this exists
 TRANSFER_IO_TIMEOUT = 12  # seconds for one phone request, independent of file size
 TRANSFER_RETRIES = 2
 
@@ -177,39 +183,126 @@ async def fetch_preview_bytes(remote_path: str) -> bytes:
         return await afc.get_file_contents(remote_path)
 
 
-async def fetch_video_frame_bytes(remote_path: str, local_dir: str, size: int) -> bytes:
-    """Downloads the full video into the shared ephemeral cache (the same one
-    double-click-open uses - a preview pre-warms it for a later open, and a later
-    open skips re-downloading a file already fetched for its preview), then asks
-    ffmpeg for one frame.
+class PhoneVideo:
+    """Seekable input for PyAV. Decode in a worker and read from AFC on its loop."""
 
-    Unlike photos, this can't stay memory-only: iPhone-recorded videos put their
-    moov atom (the index ffmpeg needs first) at the END of the file, not the start,
-    so there's no cheap prefix to fetch - confirmed by testing, and a from-scratch
-    HTTP range-proxy to stream only the needed bytes was tried and rejected (it
-    crashed under real ffmpeg retry behavior; too fragile to trust for a preview
-    thumbnail). Capped at VIDEO_PREVIEW_MAX_BYTES so a multi-GB clip can't turn a
-    single click into a multi-minute wait - callers should check the size themselves
-    and skip calling this at all above the cap.
-    """
-    local_path = os.path.join(local_dir, local_name_for(remote_path))
-    if not (os.path.exists(local_path) and os.path.getsize(local_path) == size):
-        async with afc_session() as (_, afc):
-            await afc.pull(remote_path, local_path, progress_bar=False)
+    def __init__(self, afc, handle, size):
+        self.afc = afc
+        self.handle = handle
+        self.size = size
+        self.loop = asyncio.get_running_loop()
+        self.position = 0
+        self.phone_position = 0
+        self.bytes_read = 0
+        self.stopping = threading.Event()
+        self.pending_read = None
 
-    frame_path = local_path + '.frame.jpg'
-    proc = await asyncio.create_subprocess_exec(
-        'ffmpeg', '-y', '-i', local_path, '-frames:v', '1', frame_path,
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await proc.communicate()
-    if proc.returncode != 0 or not os.path.exists(frame_path):
-        raise RuntimeError(f'ffmpeg could not extract a frame: {stderr.decode(errors="replace")[-300:]}')
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.position
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        origin = {os.SEEK_SET: 0, os.SEEK_CUR: self.position, os.SEEK_END: self.size}[whence]
+        position = origin + offset
+        if position < 0:
+            raise OSError('Invalid video seek position')
+        self.position = position
+        return position
+
+    async def read_at(self, position, length):
+        if position != self.phone_position:
+            await self.afc.fseek(self.handle, position)
+        chunk = await self.afc.fread(self.handle, length)
+        if len(chunk) != length:
+            raise OSError('The video ended early')
+        self.phone_position = position + length
+        return chunk
+
+    def read(self, length):
+        length = min(length, self.size - self.position, MAXIMUM_READ_SIZE)
+        if length <= 0 or self.stopping.is_set():
+            return b''
+        # ponytail: bound reads for a still. Revisit the budget if real movie indexes hit it.
+        if self.bytes_read + length > VIDEO_PREVIEW_READ_LIMIT:
+            self.stopping.set()
+            raise OSError('The video needs too much data for a quick preview')
+        pending = asyncio.run_coroutine_threadsafe(self.read_at(self.position, length), self.loop)
+        self.pending_read = pending
+        try:
+            if self.stopping.is_set():
+                return b''
+            chunk = pending.result(timeout=PREVIEW_TIMEOUT)
+        finally:
+            self.pending_read = None
+            pending.cancel()
+        self.position += len(chunk)
+        self.bytes_read += len(chunk)
+        return chunk
+
+    def stop(self):
+        self.stopping.set()
+        pending = self.pending_read
+        if pending is not None:
+            pending.cancel()
+
+
+def video_thumbnail(source):
+    # MOV/MP4 already index their tracks. Keep additional stream probing brief.
+    with av.open(source, format='mov', buffer_size=128 * 1024, options={
+        'enable_drefs': '0', 'probesize': '131072', 'analyzeduration': '100000', 'fpsprobesize': '0',
+    }) as container:
+        stream = next(iter(container.streams.video), None)
+        if stream is None:
+            raise ValueError('The file contains no video')
+        stream.codec_context.thread_count = 1
+        cover = None
+        for frame in islice(container.decode(stream), 4):
+            scale = min(1, PREVIEW_MAX_PX / max(frame.width, frame.height))
+            image = frame.to_image(width=max(1, round(frame.width * scale)), height=max(1, round(frame.height * scale)))
+            if frame.rotation:
+                image = image.rotate(frame.rotation, expand=True)
+                image.thumbnail((PREVIEW_MAX_PX, PREVIEW_MAX_PX))
+            if cover is None:
+                cover = image
+            # Some edited clips start with one or two black frames.
+            if max(high for _, high in image.getextrema()) >= 9:
+                return image
+        if cover is None:
+            raise ValueError('The file contains no readable frame')
+        return cover
+
+
+def photo_thumbnail(data):
+    with Image.open(io.BytesIO(data)) as image:
+        image.thumbnail((PREVIEW_MAX_PX, PREVIEW_MAX_PX))
+        return ImageOps.exif_transpose(image)
+
+
+async def decode_preview(decode, source, stop=None):
+    worker = asyncio.create_task(asyncio.to_thread(decode, source))
     try:
-        with open(frame_path, 'rb') as f:
-            return f.read()
-    finally:
-        os.remove(frame_path)
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        if stop is not None:
+            stop()
+        # Wait for the decoder before releasing its AFC session or starting another preview.
+        with suppress(Exception, asyncio.CancelledError):
+            await worker
+        raise
+
+
+async def fetch_video_preview(remote_path: str, size: int | None) -> Image.Image:
+    """Decode one cover frame with random reads. The session owns the remote handle."""
+    async with afc_session() as (_, afc):
+        if size is None:
+            size = (await afc.stat(remote_path))['st_size']
+        source = PhoneVideo(afc, await afc.fopen(remote_path), size)
+        return await decode_preview(video_thumbnail, source, source.stop)
 
 
 async def pull_and_open(remote_path: str, local_dir: str, expected_size):
@@ -348,7 +441,11 @@ class App:
         self.row_to_remote = {}
         self.row_to_size = {}
         self.row_to_mtime = {}
-        self.preview_request_id = 0
+        self.preview_key = None
+        self.preview_timer = None
+        self.preview_future = None
+        self.preview_lock = asyncio.Lock()
+        self.preview_cache = OrderedDict()
         self.current_preview_image = None  # keep a ref so Tk doesn't GC it
         self.open_tempdir = tempfile.TemporaryDirectory(prefix='iphone_viewer_', ignore_cleanup_errors=True)
         self.transfer_dest = TRANSFER_DEST_DIR
@@ -408,16 +505,18 @@ class App:
 
         ttk.Label(
             root,
-            text='Click a photo to preview it in memory (nothing saved to disk). Double-click '
+            text='Click a photo or video to preview it. Double-click '
                  'a file to open it - that copy is deleted when you close this app. '
                  'Ctrl/Shift-click to select several, then "Transfer selected" to save them '
                  'permanently to the destination shown above.',
             padding=(6, 0), wraplength=960,
         ).pack(anchor=tk.W)
 
-        self.root.after(150, self.drain_queue)
+        self.queue_timer = self.root.after(75, self.drain_queue)
 
     def on_close(self):
+        self.stop_preview()
+        self.root.after_cancel(self.queue_timer)
         self.open_tempdir.cleanup()  # ignore_cleanup_errors=True: never raises
         leftover = []
         if os.path.exists(self.open_tempdir.name):
@@ -450,62 +549,79 @@ class App:
 
     def on_select(self, _event):
         sel = self.tree.selection()
-        if not sel:
+        focus = self.tree.focus()
+        item = focus if focus in sel else next(iter(sel), None)
+        path = self.row_to_remote.get(item)
+        key = (path, self.row_to_size.get(item), self.row_to_mtime.get(item)) if path else None
+        if key == self.preview_key:
             return
-        item = sel[0]
-        remote_path = self.row_to_remote.get(item)
-        if not remote_path:
+        self.stop_preview()
+        self.preview_key = key
+        if key is None:
+            self.show_text_preview('')
             return
-        self.preview_request_id += 1
-        req_id = self.preview_request_id
-        ext = os.path.splitext(remote_path)[1].lower()
-        name = os.path.basename(remote_path)
-
-        if ext in IMAGE_EXT:
-            self.show_text_preview(f'Loading preview...\n{name}')
-            fut = asyncio.run_coroutine_threadsafe(fetch_preview_bytes(remote_path), self.loop)
-            fut.add_done_callback(lambda f, rid=req_id: self._on_preview_bytes(rid, f))
-        elif ext in VIDEO_EXT:
-            size = self.row_to_size.get(item) or 0
-            mtime = self.row_to_mtime.get(item)
-            if 0 < size <= VIDEO_PREVIEW_MAX_BYTES:
-                self.show_text_preview(f'Extracting frame...\n{name}')
-                fut = asyncio.run_coroutine_threadsafe(
-                    fetch_video_frame_bytes(remote_path, self.open_tempdir.name, size), self.loop
-                )
-                fallback = (f'{icon_for(remote_path)}\n{name}\n{mtime}\n{size / 1_000_000:.1f} MB\n\n'
-                            f'(no frame preview: {{reason}})')
-                fut.add_done_callback(lambda f, rid=req_id: self._on_preview_bytes(rid, f, fallback))
-            else:
-                cap_mb = VIDEO_PREVIEW_MAX_BYTES / 1_000_000
-                self.show_text_preview(
-                    f'{icon_for(remote_path)}\n{name}\n{mtime}\n{size / 1_000_000:.1f} MB\n\n'
-                    f'(too large for a frame preview - {cap_mb:.0f}MB cap; double-click to open)'
-                )
+        image = self.preview_cache.get(key)
+        if image is not None:
+            self.preview_cache.move_to_end(key)
+            self.show_image_preview(image)
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if ext == '.aae':
+            self.show_text_preview(f'{os.path.basename(path)}\n\nPhoto edits file. Select the matching photo to preview.')
+        elif ext in IMAGE_EXT or ext in VIDEO_EXT:
+            self.show_text_preview(self.preview_message(key, 'Loading preview…'))
+            self.preview_timer = self.root.after(PREVIEW_DELAY_MS, self.start_preview, key)
         else:
-            self.show_text_preview(name)
+            self.show_text_preview(os.path.basename(path))
 
-    def _on_preview_bytes(self, req_id, fut, fallback_text=None):
-        if req_id != self.preview_request_id:
-            return  # selection moved on before this arrived; discard
-        try:
-            data = fut.result()
-        except Exception as e:
-            text = fallback_text.format(reason=e) if fallback_text else f'Preview failed:\n{e}'
-            self.root.after(0, lambda: self.show_text_preview(text))
-            return
-        self.root.after(0, lambda: self._render_image_preview(req_id, data))
+    def stop_preview(self):
+        if self.preview_timer is not None:
+            self.root.after_cancel(self.preview_timer)
+            self.preview_timer = None
+        if self.preview_future is not None:
+            self.preview_future.cancel()
+            self.preview_future = None
+        self.preview_key = None
 
-    def _render_image_preview(self, req_id, data: bytes):
-        if req_id != self.preview_request_id:
-            return
+    def start_preview(self, key):
+        self.preview_timer = None
+        path, size, _ = key
+        self.preview_future = asyncio.run_coroutine_threadsafe(self.load_preview(path, size), self.loop)
+        self.preview_future.add_done_callback(lambda future: ui_queue.put(('preview', (key, future))))
+
+    async def load_preview(self, path, size):
+        async def thumbnail():
+            if os.path.splitext(path)[1].lower() in VIDEO_EXT:
+                return await fetch_video_preview(path, size)
+            return await decode_preview(photo_thumbnail, await fetch_preview_bytes(path))
+
+        async with self.preview_lock:
+            return await asyncio.wait_for(thumbnail(), timeout=PREVIEW_TIMEOUT)
+
+    def finish_preview(self, key, future):
+        if future is not self.preview_future:
+            return  # a newer selection owns the preview pane
+        self.preview_future = None
         try:
-            img = Image.open(io.BytesIO(data))
-            img.thumbnail((PREVIEW_MAX_PX, PREVIEW_MAX_PX))
-            photo = ImageTk.PhotoImage(img)
-        except Exception as e:
-            self.show_text_preview(f'Cannot decode preview:\n{e}')
-            return
+            image = future.result()
+        except asyncio.TimeoutError:
+            self.show_text_preview(self.preview_message(key, 'Preview timed out. Double-click to open.'))
+        except Exception:
+            self.show_text_preview(self.preview_message(key, 'Could not read the preview. Double-click to open.'))
+        else:
+            self.preview_cache[key] = image
+            if len(self.preview_cache) > PREVIEW_CACHE_SIZE:
+                self.preview_cache.popitem(last=False)
+            self.show_image_preview(image)
+
+    @staticmethod
+    def preview_message(key, message):
+        path, size, _ = key
+        size_text = f'\n{size / 1_000_000:.1f} MB' if size else ''
+        return f'{icon_for(path)}\n{os.path.basename(path)}{size_text}\n\n{message}'
+
+    def show_image_preview(self, image):
+        photo = ImageTk.PhotoImage(image)
         self.current_preview_image = photo
         self.preview_label.configure(image=photo, text='')
 
@@ -563,6 +679,8 @@ class App:
             self.status_var.set('Cancelling - finishing current chunk...')
 
     def populate(self, files):
+        self.stop_preview()
+        self.show_text_preview('')
         self.tree.delete(*self.tree.get_children())
         self.row_to_remote.clear()
         self.row_to_size.clear()
@@ -582,6 +700,9 @@ class App:
             while True:
                 kind, payload = ui_queue.get_nowait()
                 if kind == 'connecting':
+                    self.stop_preview()
+                    self.preview_cache.clear()
+                    self.show_text_preview('')
                     self.status_var.set(f'Connecting to {payload}...')
                 elif kind == 'connected':
                     self.status_var.set(f'Connected: {payload} - scanning...')
@@ -590,10 +711,12 @@ class App:
                     self.status_var.set(f'{len(payload)} files (newest {self.state["folder_count"]} folders)')
                 elif kind == 'disconnected':
                     self.status_var.set('Waiting for device...')
-                    self.tree.delete(*self.tree.get_children())
-                    self.show_text_preview('')
+                    self.preview_cache.clear()
+                    self.populate([])
                 elif kind == 'error':
                     self.status_var.set(f'Error: {payload}')
+                elif kind == 'preview':
+                    self.finish_preview(*payload)
                 elif kind == 'transfer_progress':
                     index, total, name, bytes_done, total_bytes, rate, eta = payload
                     pct = (bytes_done / total_bytes * 100) if total_bytes else 100
@@ -631,7 +754,7 @@ class App:
                         self.progress['value'] = 0
         except queue.Empty:
             pass
-        self.root.after(150, self.drain_queue)
+        self.queue_timer = self.root.after(75, self.drain_queue)
 
 
 def main():

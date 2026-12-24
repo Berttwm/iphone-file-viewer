@@ -33,10 +33,6 @@ installer:**
 - **macOS**: nothing extra.
 - **Linux**: `sudo apt install usbmuxd libimobiledevice6 python3-tk` (or your
   distro's equivalent).
-- **All platforms**: `ffmpeg` on your `PATH`, only for video frame previews
-  (`winget install ffmpeg` / `brew install ffmpeg` / `apt install ffmpeg`).
-  Everything else works fine without it. Not bundled by the Windows
-  installer either — same requirement either way.
 
 ## Using it
 
@@ -49,10 +45,10 @@ Waiting for device...  →  Connecting to <serial>...  →  Connected: <name> - 
 
 ...and then the list fills in, newest first (shown above).
 
-**2. Click a photo to preview it.** Nothing is saved to disk — it's decoded
-straight into memory. Click a video under 250MB and it grabs one frame with
-`ffmpeg` instead (bigger videos show icon + info only, so a click never
-turns into a multi-minute wait):
+**2. Click a photo or video to preview it.** A click shows the file details,
+then the photo or a video cover frame. Even large videos can show a cover by
+reading just the parts needed for that frame. Recent previews open immediately
+when you click them again. Previews stay in memory.
 
 ![Preview pane](docs/screenshot-preview.png)
 
@@ -72,9 +68,8 @@ keeps files that already finished.
 
 - **Event-driven device detection** — reacts to a `usbmuxd` push
   notification, no polling loop.
-- **Memory-only photo preview** — decoded straight from bytes, never
-  written to disk. Video preview needs a temp download (see
-  [ARCHITECTURE.md](ARCHITECTURE.md) for why).
+- **Memory-only previews** for photos and video cover frames. The video decoder
+  is included in the Windows installer.
 - **Smallest-file-first transfer order** with live MB/s + ETA, so a large
   file never silently blocks quick ones.
 - **Crash-safe transfers** — atomic `.partial` → final rename, so a
