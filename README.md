@@ -6,7 +6,7 @@ several and transfer them permanently. Built because Windows' MTP/Explorer
 view of an iPhone can get stuck showing stale folders; this talks to the
 phone over a different protocol (AFC) that doesn't share that failure mode.
 
-![Main window with file list](docs/screenshot-list.png)
+![Video preview, file actions and Show earlier files](docs/screenshot-video-preview.png)
 
 ## Install
 
@@ -43,27 +43,23 @@ prompted. The app picks this up on its own — no button to press:
 Waiting for device...  →  Connecting to <serial>...  →  Connected: <name> - scanning...
 ```
 
-...and then the list fills in, newest first (shown above).
+The list fills in, newest first. **Show earlier files** adds the next batch
+to the same list and scrolls to the new entries.
 
 **2. Click a photo or video to preview it.** A click shows the file details,
 then the photo or a video cover frame. Even large videos can show a cover by
-reading just the parts needed for that frame. Click the play icon on a video
-cover for a short muted clip. The full running time is below the cover. Recent
+reading just the parts needed for that frame. The play button shows the full
+running time. Click it to preview up to five seconds without sound. Recent
 previews open immediately when you click them again. Previews stay in memory.
 
-![Preview pane](docs/screenshot-preview.png)
-
-**3. Double-click any file to open it** with your normal viewer/player. That
-copy lives in a temp folder that's deleted automatically when you close the
-app.
+**3. Choose Open file** or double-click a row to open the file in your normal
+viewer. This copy is temporary and is cleared when you close the app.
 
 **4. Select several files (Ctrl/Shift-click) to transfer them permanently.**
-Pick a destination with **Change...**, then **Transfer selected**. A live
+Pick a destination with **Change...**, then click **Transfer**. A live
 progress bar tracks bytes, speed, and ETA. If the phone briefly stops
 responding, the app reconnects and continues the current file. **Cancel**
 keeps files that already finished.
-
-![Transfer with progress bar](docs/screenshot-transfer.png)
 
 ## Notable features
 

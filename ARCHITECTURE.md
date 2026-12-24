@@ -19,9 +19,11 @@ notifications — the app holds one open and reacts to it, rather than polling
 
 ## Scanning
 
-Only the 2 newest `DCIM/xxxAPPLE` folders are scanned on connect (where new
-media actually lands); "Load older" expands that. Files are read via AFC's
-`stat`, sorted newest-first by `st_mtime`.
+The initial list scans the two newest `DCIM/xxxAPPLE` folders. **Show earlier
+files** reads up to two older folders per click, starting before the oldest
+folder already shown. The list keeps its selection, remains sorted by
+modification time and scrolls to the first new row. Refresh rereads the
+number of folders currently shown.
 
 ## Preview
 
@@ -34,15 +36,15 @@ movie index and initial video packets directly over AFC, even if the index
 is at the end of a multi-gigabyte movie. The app keeps the original rotation
 and stores the scaled cover in memory. The previous preview copied the full
 movie and spawned a console program, which caused the Windows window flash.
-Movie size can vary freely. Each video preview has a 32 MiB read budget and
-an active preview has a six-second deadline.
+Movie size can vary freely. Cover previews have a 32 MiB read budget and a
+six-second deadline.
 
-The duration below the video cover comes from the movie metadata and is rounded
-to the nearest whole second. The play button sits over the cover. The motion
-preview starts once two samples are ready and shows about one second of muted
-video. It decodes only the video track and samples up to eight frames per
-second. The app falls back to the cover if the motion preview cannot start
-within one second, and cancels it when the selection changes or a transfer starts.
+The play button includes the video's duration from the movie metadata, rounded
+to the nearest second. The muted preview starts once two samples are ready
+and streams the first five seconds. It decodes only the video track and samples
+up to eight frames per second. A motion preview has a 96 MiB read budget and
+returns to the cover if it cannot start within one second. Changing the
+selection or starting a transfer cancels the motion preview.
 
 The pane shows file details immediately. A 100 ms delay lets a sequence of
 clicks settle before reading the phone. A new selection cancels the older

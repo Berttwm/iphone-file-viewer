@@ -17,14 +17,15 @@ import tkinter as tk
 from collections import OrderedDict, deque
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime
+from functools import lru_cache
 from itertools import islice
 from tkinter import filedialog, messagebox, ttk
 from typing import NamedTuple
 
 import av
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
 from pymobiledevice3.exceptions import (
-    AfcException, BadDevError, ConnectionFailedError, ConnectionTerminatedError,
+    AfcException, AfcFileNotFoundError, BadDevError, ConnectionFailedError, ConnectionTerminatedError,
     DeviceNotFoundError, NoDeviceConnectedError,
 )
 from pymobiledevice3.lockdown import create_using_usbmux
@@ -45,11 +46,10 @@ PREVIEW_DELAY_MS = 100
 PREVIEW_TIMEOUT = 6  # seconds for a cover or photo preview
 PREVIEW_CACHE_SIZE = 32
 VIDEO_PREVIEW_READ_LIMIT = 32 * 1024**2
-MOTION_SECONDS = 1.25
+MOTION_READ_LIMIT = 96 * 1024**2
+MOTION_SECONDS = 5
 MOTION_FPS = 8
 MOTION_START_MS = 1000
-PLAY_BUTTON_BG = '#172436'
-PLAY_BUTTON_HOVER = '#095BB6'
 TRANSFER_DEST_DIR = os.path.join(os.path.expanduser('~'), 'Downloads', 'iPhone Transfer')
 TRANSFER_IO_TIMEOUT = 12  # seconds for one phone request, independent of file size
 TRANSFER_RETRIES = 2
@@ -69,7 +69,7 @@ def icon_for(name: str) -> str:
 def local_name_for(remote_path: str) -> str:
     """Folder-prefixed so files from different DCIM/xxxAPPLE folders never collide - iOS
     resets its IMG_#### counter per folder, so plain basenames collide constantly once
-    more than one folder is involved (e.g. via "Load older" or a wide multi-select)."""
+    more than one folder is involved (e.g. when earlier files are shown)."""
     parts = remote_path.split('/')
     folder = parts[2] if len(parts) >= 3 else ''
     basename = os.path.basename(remote_path)
@@ -116,9 +116,16 @@ async def afc_session(serial=None):
         await lockdown.close()
 
 
-async def scan_recent(afc: AfcService, folder_count: int):
+class FilePage(NamedTuple):
+    files: list[tuple[str, datetime | None, int | None]]
+    folders: list[str]
+    more: bool
+
+
+async def scan_file_page(afc: AfcService, folder_count: int, before=None) -> FilePage:
     folders = await afc.listdir('/DCIM')
-    folders = sorted((f for f in folders if not f.startswith('.')), reverse=True)[:folder_count]
+    folders = sorted((f for f in folders if not f.startswith('.') and (before is None or f < before)), reverse=True)
+    batch = folders[:folder_count]
 
     sem = asyncio.Semaphore(8)
 
@@ -127,38 +134,42 @@ async def scan_recent(afc: AfcService, folder_count: int):
             try:
                 info = await afc.stat(path)
                 return path, info.get('st_mtime'), info.get('st_size')
-            except Exception:
+            except AfcFileNotFoundError:
                 return None
 
-    tasks = []
-    for folder in folders:
+    paths = []
+    for folder in batch:
         folder_path = f'/DCIM/{folder}'
         try:
             entries = await afc.listdir(folder_path)
-        except Exception:
+        except AfcFileNotFoundError:
             continue
-        tasks.extend(stat_one(f'{folder_path}/{e}') for e in entries)
+        paths.extend(f'{folder_path}/{e}' for e in entries)
 
-    results = [r for r in await asyncio.gather(*tasks) if r]
+    results = [r for r in await asyncio.gather(*(stat_one(path) for path in paths)) if r]
     results.sort(key=lambda r: r[1] or datetime.min, reverse=True)
-    return results
+    return FilePage(results, batch, len(folders) > len(batch))
 
 
-async def handle_connected(mux_device, folder_count: int) -> bool:
+async def scan_recent(afc: AfcService, folder_count: int):
+    return (await scan_file_page(afc, folder_count)).files
+
+
+async def handle_connected(mux_device) -> bool:
     ui_queue.put(('connecting', mux_device.serial))
     try:
         async with afc_session(serial=mux_device.serial) as (lockdown, afc):
             name = lockdown.short_info.get('DeviceName', mux_device.serial)
             ui_queue.put(('connected', name))
-            files = await scan_recent(afc, folder_count)
-            ui_queue.put(('files', files))
+            page = await scan_file_page(afc, INITIAL_FOLDERS)
+            ui_queue.put(('files', page))
         return True
     except Exception as e:
         ui_queue.put(('error', f'{e}  (unlock the phone and tap Trust if prompted)'))
         return False
 
 
-async def device_watch_loop(state: dict):
+async def device_watch_loop():
     """Event-driven: blocks on usbmuxd's Listen socket, no polling."""
     while True:
         try:
@@ -177,7 +188,7 @@ async def device_watch_loop(state: dict):
                 dev = devices[0]
                 if dev.serial != connected_serial or not last_ok:
                     connected_serial = dev.serial
-                    last_ok = await handle_connected(dev, state['folder_count'])
+                    last_ok = await handle_connected(dev)
         except Exception as e:
             ui_queue.put(('error', f'usbmuxd connection lost: {e}'))
             await asyncio.sleep(3)
@@ -192,10 +203,11 @@ async def fetch_preview_bytes(remote_path: str) -> bytes:
 class PhoneVideo:
     """Seekable input for PyAV. Decode in a worker and read from AFC on its loop."""
 
-    def __init__(self, afc, handle, size):
+    def __init__(self, afc, handle, size, read_limit=VIDEO_PREVIEW_READ_LIMIT):
         self.afc = afc
         self.handle = handle
         self.size = size
+        self.read_limit = read_limit
         self.loop = asyncio.get_running_loop()
         self.position = 0
         self.phone_position = 0
@@ -233,8 +245,8 @@ class PhoneVideo:
         length = min(length, self.size - self.position, MAXIMUM_READ_SIZE)
         if length <= 0 or self.stopping.is_set():
             return b''
-        # ponytail: bound reads for a still. Revisit the budget if real movie indexes hit it.
-        if self.bytes_read + length > VIDEO_PREVIEW_READ_LIMIT:
+        # ponytail: bound each preview. A high-bitrate clip may end before the time limit.
+        if self.bytes_read + length > self.read_limit:
             self.stopping.set()
             raise OSError('The video needs too much data for a quick preview')
         pending = asyncio.run_coroutine_threadsafe(self.read_at(self.position, length), self.loop)
@@ -353,12 +365,12 @@ async def decode_preview(decode, source, stop=None):
         raise
 
 
-async def read_video_preview(remote_path, size, decode):
+async def read_video_preview(remote_path, size, decode, *, read_limit=VIDEO_PREVIEW_READ_LIMIT):
     """Decode from seekable reads. The session owns the remote handle."""
     async with afc_session() as (_, afc):
         if size is None:
             size = (await afc.stat(remote_path))['st_size']
-        source = PhoneVideo(afc, await afc.fopen(remote_path), size)
+        source = PhoneVideo(afc, await afc.fopen(remote_path), size, read_limit)
         return await decode_preview(decode, source, source.stop)
 
 
@@ -374,6 +386,29 @@ def video_duration_label(duration):
         hours, minutes = divmod(minutes, 60)
         return f'{hours}:{minutes:02d}:{seconds:02d}'
     return f'{minutes}:{seconds:02d}'
+
+
+@lru_cache(maxsize=32)
+def playback_badge(duration, playing, highlighted):
+    scale = 3
+    font = ImageFont.load_default(size=14 * scale)
+    height = 42 * scale
+    width = round(font.getlength(duration)) + 58 * scale if duration else 48 * scale
+    badge = Image.new('RGBA', (width, height))
+    draw = ImageDraw.Draw(badge)
+    draw.rounded_rectangle((1, 1, width - 2, height - 2), radius=height // 2,
+                           fill=(32, 47, 63, 240) if highlighted else (15, 21, 29, 219),
+                           outline=(235, 247, 255, 225 if highlighted else 128), width=scale)
+    x, y = 22 * scale if duration else width // 2, height // 2
+    if playing:
+        draw.rounded_rectangle((x - 5 * scale, y - 5 * scale, x + 5 * scale, y + 5 * scale),
+                               radius=scale, fill='white')
+    else:
+        draw.polygon(((x - 4 * scale, y - 6 * scale), (x - 4 * scale, y + 6 * scale), (x + 6 * scale, y)),
+                     fill='white')
+    if duration:
+        draw.text((38 * scale, y), duration, fill='white', font=font, anchor='lm')
+    return badge.resize((round(width / scale), height // scale), Image.Resampling.LANCZOS)
 
 
 async def pull_and_open(remote_path: str, local_dir: str, expected_size):
@@ -505,10 +540,15 @@ async def pull_bulk(items, dest_dir: str, cancel_event: threading.Event):
 
 
 class App:
-    def __init__(self, root, loop, state):
+    def __init__(self, root, loop):
         self.root = root
         self.loop = loop
-        self.state = state
+        self.device_serial = None
+        self.folder_count = INITIAL_FOLDERS
+        self.oldest_folder = None
+        self.more_files = False
+        self.scan_future = None
+        self.open_future = None
         self.row_to_remote = {}
         self.row_to_size = {}
         self.row_to_mtime = {}
@@ -518,12 +558,17 @@ class App:
         self.preview_lock = asyncio.Lock()
         self.preview_cache = OrderedDict()
         self.preview_bitmap = None
+        self.fitted_preview = None
         self.current_preview_image = None  # keep a ref so Tk doesn't GC it
+        self.play_image = None
+        self.play_duration = ''
+        self.play_hover = False
         self.motion_token = None
         self.motion_future = None
         self.motion_timer = None
         self.motion_started = None
         self.motion_frames = deque()
+        self.motion_last_slot = -1
         self.open_tempdir = tempfile.TemporaryDirectory(prefix='iphone_viewer_', ignore_cleanup_errors=True)
         self.transfer_dest = TRANSFER_DEST_DIR
         self.cancel_event = None
@@ -536,18 +581,23 @@ class App:
 
         top = ttk.Frame(root, padding=6)
         top.pack(fill=tk.X)
-        self.status_var = tk.StringVar(value='Waiting for device...')
-        ttk.Label(top, textvariable=self.status_var).pack(side=tk.LEFT)
-        ttk.Button(top, text='Rescan', command=self.rescan).pack(side=tk.RIGHT)
-        ttk.Button(top, text='Load older', command=self.load_older).pack(side=tk.RIGHT, padx=4)
+        self.status_var = tk.StringVar(value='Connect your iPhone')
+        self.refresh_btn = ttk.Button(top, text='Refresh', command=self.rescan, state=tk.DISABLED)
+        self.refresh_btn.pack(side=tk.RIGHT)
+        self.earlier_btn = ttk.Button(top, text='Show earlier files', command=self.show_earlier, state=tk.DISABLED)
+        self.earlier_btn.pack(side=tk.RIGHT, padx=4)
+        ttk.Label(top, textvariable=self.status_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         transfer_row = ttk.Frame(root, padding=(6, 0))
         transfer_row.pack(fill=tk.X)
-        self.transfer_btn = ttk.Button(transfer_row, text='Transfer selected', command=self.transfer_selected)
+        self.open_btn = ttk.Button(transfer_row, text='Open file', command=self.open_selected, state=tk.DISABLED)
+        self.open_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.transfer_btn = ttk.Button(transfer_row, text='Transfer selected', command=self.transfer_selected,
+                                       state=tk.DISABLED, width=18)
         self.transfer_btn.pack(side=tk.LEFT)
         self.cancel_btn = ttk.Button(transfer_row, text='Cancel', command=self.cancel_transfer, state=tk.DISABLED)
         self.cancel_btn.pack(side=tk.LEFT, padx=4)
-        self.progress = ttk.Progressbar(transfer_row, mode='determinate', maximum=100, length=200)
+        self.progress = ttk.Progressbar(transfer_row, mode='determinate', maximum=100, length=145)
         self.progress.pack(side=tk.LEFT, padx=8)
         self.dest_var = tk.StringVar(value=f'To: {self.transfer_dest}')
         ttk.Label(transfer_row, textvariable=self.dest_var).pack(side=tk.LEFT, padx=8)
@@ -571,42 +621,33 @@ class App:
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         vsb.pack(side=tk.LEFT, fill=tk.Y)
         self.tree.bind('<<TreeviewSelect>>', self.on_select)
-        self.tree.bind('<Double-1>', self.on_double_click)
+        self.tree.bind('<Double-1>', lambda event: self.open_row(self.tree.identify_row(event.y)))
+        self.tree.bind('<Return>', lambda _: self.open_selected())
 
         self.preview_pane = ttk.Frame(body, width=PREVIEW_MAX_PX)
         self.preview_pane.pack(side=tk.LEFT, fill=tk.Y, padx=10)
         self.preview_pane.pack_propagate(False)
-        preview_content = ttk.Frame(self.preview_pane)
-        preview_content.pack(expand=True)
-        self.preview_label = ttk.Label(preview_content, anchor=tk.CENTER, justify=tk.CENTER,
+        self.preview_label = ttk.Label(self.preview_pane, anchor=tk.CENTER, justify=tk.CENTER,
                                         wraplength=PREVIEW_MAX_PX)
         self.preview_label.pack(fill=tk.BOTH, expand=True)
-        self.video_duration = ttk.Label(preview_content, padding=(0, 5, 0, 0))
         self.play_button = tk.Button(
-            self.preview_label, text='▶', command=self.toggle_motion, font=('Segoe UI Symbol', 18),
-            background=PLAY_BUTTON_BG, activebackground=PLAY_BUTTON_HOVER,
-            foreground='white', activeforeground='white',
-            highlightthickness=2, highlightbackground='white', highlightcolor='#40A7FF',
-            borderwidth=0, padx=0, pady=0,
+            self.preview_label, text='Play preview', command=self.toggle_motion, compound=tk.NONE,
+            highlightthickness=0, borderwidth=0, padx=0, pady=0, relief=tk.FLAT,
         )
         self.play_button.bind('<Enter>', lambda _: self.highlight_play_button(True))
         self.play_button.bind('<Leave>', lambda _: self.highlight_play_button(False))
+        self.play_button.bind('<FocusIn>', lambda _: self.draw_play_button())
+        self.play_button.bind('<FocusOut>', lambda _: self.draw_play_button())
         self.play_button.bind('<Return>', lambda _: self.play_button.invoke())
         self.preview_pane.bind('<Configure>', lambda _: self.draw_preview_image())
-
-        ttk.Label(
-            root,
-            text='Click a photo or video to preview it. Double-click '
-                 'a file to open it - that copy is deleted when you close this app. '
-                 'Ctrl/Shift-click to select several, then "Transfer selected" to save them '
-                 'permanently to the destination shown above.',
-            padding=(6, 0), wraplength=960,
-        ).pack(anchor=tk.W)
 
         self.queue_timer = self.root.after(75, self.drain_queue)
 
     def on_close(self):
+        self.cancel_scan()
         self.stop_preview()
+        if self.open_future is not None:
+            self.open_future.cancel()
         self.root.after_cancel(self.queue_timer)
         self.open_tempdir.cleanup()  # ignore_cleanup_errors=True: never raises
         leftover = []
@@ -623,23 +664,92 @@ class App:
         self.root.destroy()
 
     def rescan(self):
-        self.status_var.set('Rescanning...')
-        asyncio.run_coroutine_threadsafe(self._rescan_current(), self.loop)
+        self.request_files(earlier=False)
 
-    async def _rescan_current(self):
+    def show_earlier(self):
+        if self.more_files:
+            self.request_files(earlier=True)
+
+    def request_files(self, *, earlier):
+        if self.device_serial is None or self.scan_future is not None:
+            return
+        self.status_var.set('Finding earlier files…' if earlier else 'Refreshing files…')
+        count = INITIAL_FOLDERS if earlier else self.folder_count
+        before = self.oldest_folder if earlier else None
+        self.scan_future = asyncio.run_coroutine_threadsafe(self.scan_files(self.device_serial, count, before), self.loop)
+        self.scan_future.add_done_callback(lambda future: ui_queue.put(('scan_complete', (future, earlier))))
+        self.update_scan_buttons()
+
+    @staticmethod
+    async def scan_files(serial, count, before):
+        async with afc_session(serial=serial) as (_, afc):
+            return await scan_file_page(afc, count, before)
+
+    def cancel_scan(self):
+        if self.scan_future is not None:
+            self.scan_future.cancel()
+            self.scan_future = None
+
+    def update_scan_buttons(self):
+        ready = self.device_serial is not None and self.scan_future is None
+        self.refresh_btn.configure(state=tk.NORMAL if ready else tk.DISABLED)
+        self.earlier_btn.configure(state=tk.NORMAL if ready and self.more_files else tk.DISABLED)
+
+    def change_phone(self, serial):
+        self.cancel_scan()
+        self.device_serial = serial
+        self.folder_count = INITIAL_FOLDERS
+        self.oldest_folder = None
+        self.more_files = False
+        self.preview_cache.clear()
+        self.populate([])
+        self.refresh_btn.configure(state=tk.DISABLED)
+        self.earlier_btn.configure(state=tk.DISABLED)
+
+    def finish_scan(self, future, earlier):
+        if future is not self.scan_future:
+            return
+        self.scan_future = None
         try:
-            async with afc_session() as (_, afc):
-                files = await scan_recent(afc, self.state['folder_count'])
-            ui_queue.put(('files', files))
-        except Exception as e:
-            ui_queue.put(('error', str(e)))
+            page = future.result()
+        except Exception as error:
+            self.status_var.set(f'Could not list files: {error}')
+            self.update_scan_buttons()
+        else:
+            self.show_file_page(page, earlier=earlier)
 
-    def load_older(self):
-        self.state['folder_count'] += 2
-        self.rescan()
+    def show_file_page(self, page, *, earlier=False):
+        if earlier:
+            self.folder_count += len(page.folders)
+            previous_rows = self.tree.get_children()
+            new_rows = self.add_file_rows(page.files)
+            if new_rows:
+                if previous_rows and self.row_date(new_rows[0]) > self.row_date(previous_rows[-1]):
+                    for index, row in enumerate(sorted(self.row_to_mtime, key=self.row_date, reverse=True)):
+                        self.tree.move(row, '', index)
+                self.tree.see(new_rows[0])
+            message = f'Added {len(new_rows):,} earlier files' if new_rows else 'No files in this batch'
+        else:
+            self.folder_count = max(INITIAL_FOLDERS, len(page.folders))
+            self.oldest_folder = None
+            self.populate(page.files)
+            message = ''
+        if page.folders:
+            self.oldest_folder = page.folders[-1]
+        self.more_files = page.more
+        self.update_scan_buttons()
+        if self.cancel_event is None:
+            total = f'{len(self.row_to_remote):,} files shown'
+            if not self.more_files:
+                total = f'All {len(self.row_to_remote):,} files shown'
+            self.status_var.set(f'{message} · {total}' if message else total)
+
+    def row_date(self, row):
+        return self.row_to_mtime[row] or datetime.min
 
     def on_select(self, _event):
         sel = self.tree.selection()
+        self.update_selection_buttons()
         focus = self.tree.focus()
         item = focus if focus in sel else next(iter(sel), None)
         path = self.row_to_remote.get(item)
@@ -668,8 +778,7 @@ class App:
     def stop_preview(self):
         self.stop_motion()
         self.play_button.place_forget()
-        self.highlight_play_button(False)
-        self.video_duration.pack_forget()
+        self.play_hover = False
         if self.preview_timer is not None:
             self.root.after_cancel(self.preview_timer)
             self.preview_timer = None
@@ -700,9 +809,9 @@ class App:
         try:
             preview = future.result()
         except asyncio.TimeoutError:
-            self.show_text_preview(self.preview_message(key, 'Preview timed out. Double-click to open.'))
+            self.show_text_preview(self.preview_message(key, 'Preview timed out.'))
         except Exception:
-            self.show_text_preview(self.preview_message(key, 'Could not read the preview. Double-click to open.'))
+            self.show_text_preview(self.preview_message(key, 'Could not read the preview.'))
         else:
             self.preview_cache[key] = preview
             if len(self.preview_cache) > PREVIEW_CACHE_SIZE:
@@ -717,20 +826,33 @@ class App:
 
     def set_play_enabled(self, enabled):
         self.play_button.configure(state=tk.NORMAL if enabled else tk.DISABLED, cursor='hand2' if enabled else '')
-        if not enabled:
-            self.highlight_play_button(False)
+        self.draw_play_button()
 
     def highlight_play_button(self, hovered):
-        hovered = hovered and self.play_button.cget('state') != tk.DISABLED
-        self.play_button.configure(background=PLAY_BUTTON_HOVER if hovered else PLAY_BUTTON_BG)
+        self.play_hover = hovered
+        self.draw_play_button()
+
+    def draw_play_button(self):
+        if self.fitted_preview is None or not self.play_button.winfo_manager():
+            return
+        focused = self.root.focus_get() == self.play_button
+        highlighted = self.play_button.cget('state') != tk.DISABLED and (self.play_hover or focused)
+        badge = playback_badge(self.play_duration, self.motion_token is not None, highlighted)
+        image = self.fitted_preview
+        # Use the cover pixels behind the rounded control so it blends into the image.
+        background = tuple(value // 257 for value in self.root.winfo_rgb(self.root.cget('background')))
+        button_image = Image.new('RGB', badge.size, background)
+        button_image.paste(image, ((badge.width - image.width) // 2, (badge.height - image.height) // 2))
+        button_image.paste(badge, (0, 0), badge)
+        self.play_image = ImageTk.PhotoImage(button_image)
+        self.play_button.configure(image=self.play_image)
 
     def show_preview(self, preview):
         if isinstance(preview, VideoCover):
-            if preview.duration is not None:
-                self.video_duration.configure(text=video_duration_label(preview.duration))
-                self.video_duration.pack(side=tk.BOTTOM, before=self.preview_label)
+            self.play_duration = video_duration_label(preview.duration)
+            self.play_button.configure(text=f'Play preview {self.play_duration}'.rstrip())
             self.set_play_enabled(self.cancel_event is None)
-            self.play_button.place(relx=0.5, rely=0.5, anchor=tk.CENTER, width=48, height=48)
+            self.play_button.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
             preview = preview.image
         self.show_image_preview(preview)
 
@@ -743,7 +865,8 @@ class App:
             return
         path, size, _ = self.preview_key
         token = self.motion_token = object()
-        self.play_button.configure(text='■')
+        self.play_button.configure(text='Stop preview')
+        self.draw_play_button()
 
         def emit(slot, image):
             ui_queue.put(('motion_frame', (token, slot, image)))
@@ -751,8 +874,9 @@ class App:
         async def play():
             async with self.preview_lock:
                 return await asyncio.wait_for(
-                    read_video_preview(path, size, lambda source: stream_motion_frames(source, emit)),
-                    timeout=PREVIEW_TIMEOUT,
+                    read_video_preview(path, size, lambda source: stream_motion_frames(source, emit),
+                                       read_limit=MOTION_READ_LIMIT),
+                    timeout=MOTION_SECONDS + 2,
                 )
 
         self.motion_future = asyncio.run_coroutine_threadsafe(play(), self.loop)
@@ -771,7 +895,7 @@ class App:
             self.motion_future = None
         self.motion_frames.clear()
         self.motion_started = None
-        self.play_button.configure(text='▶')
+        self.motion_last_slot = -1
         if restore:
             self.show_preview(self.preview_cache[self.preview_key])
 
@@ -782,6 +906,7 @@ class App:
     def receive_motion_frame(self, token, slot, image):
         if token is not self.motion_token:
             return
+        self.motion_last_slot = slot
         self.motion_frames.append((slot, image))
         if self.motion_started is None and len(self.motion_frames) >= 2:
             self.root.after_cancel(self.motion_timer)
@@ -792,7 +917,9 @@ class App:
     def advance_motion(self):
         self.motion_timer = None
         elapsed = time.monotonic() - self.motion_started
-        if elapsed >= MOTION_SECONDS:
+        available_end = (self.motion_last_slot + 1) / MOTION_FPS
+        end = min(MOTION_SECONDS, available_end) if self.motion_future is None else MOTION_SECONDS
+        if elapsed >= end or elapsed > available_end + 0.5:
             self.stop_motion(restore=True)
             return
         image = None
@@ -808,13 +935,10 @@ class App:
         if token is not self.motion_token:
             return
         self.motion_future = None
-        try:
+        with suppress(Exception):
             future.result()
-        except Exception:
+        if self.motion_started is None:
             self.motion_unavailable()
-        else:
-            if self.motion_started is None:
-                self.motion_unavailable()
 
     def show_image_preview(self, image):
         self.preview_bitmap = image
@@ -826,33 +950,44 @@ class App:
             return
         width = self.preview_pane.winfo_width()
         height = self.preview_pane.winfo_height()
-        if self.video_duration.winfo_manager():
-            height -= self.video_duration.winfo_reqheight()
         if min(width, height) > 1 and (image.width > width or image.height > height):
             image = image.copy()
             image.thumbnail((width, height))
         photo = ImageTk.PhotoImage(image)
         self.current_preview_image = photo
+        self.fitted_preview = image
         self.preview_label.configure(image=photo, text='')
+        self.draw_play_button()
 
     def show_text_preview(self, text: str):
         self.preview_bitmap = None
+        self.fitted_preview = None
         self.current_preview_image = None
         self.preview_label.configure(image='', text=text)
 
-    def on_double_click(self, _event):
-        sel = self.tree.selection()
-        if not sel:
+    def update_selection_buttons(self):
+        count = len(self.tree.selection())
+        idle = self.cancel_event is None
+        self.open_btn.configure(state=tk.NORMAL if count == 1 and idle and self.open_future is None else tk.DISABLED)
+        transfer = f'Transfer {count} files' if count > 1 else 'Transfer file' if count else 'Transfer selected'
+        self.transfer_btn.configure(text=transfer, state=tk.NORMAL if count and idle else tk.DISABLED)
+
+    def open_selected(self):
+        selection = self.tree.selection()
+        if len(selection) == 1:
+            self.open_row(selection[0])
+
+    def open_row(self, row):
+        remote_path = self.row_to_remote.get(row)
+        if not remote_path or self.open_future is not None or self.cancel_event is not None:
             return
-        item = sel[0]
-        remote_path = self.row_to_remote.get(item)
-        size = self.row_to_size.get(item)
-        if not remote_path:
-            return
+        self.stop_motion(restore=True)
         self.status_var.set(f'Opening {os.path.basename(remote_path)}...')
-        asyncio.run_coroutine_threadsafe(
-            pull_and_open(remote_path, self.open_tempdir.name, size), self.loop
+        self.open_future = asyncio.run_coroutine_threadsafe(
+            pull_and_open(remote_path, self.open_tempdir.name, self.row_to_size[row]), self.loop
         )
+        self.open_future.add_done_callback(lambda future: ui_queue.put(('open_complete', future)))
+        self.update_selection_buttons()
 
     def choose_destination(self):
         chosen = filedialog.askdirectory(initialdir=self.transfer_dest, title='Choose transfer destination')
@@ -869,12 +1004,11 @@ class App:
             return
         sel = self.tree.selection()
         if not sel:
-            self.status_var.set('No files selected - ctrl/shift-click rows first.')
             return
         self.stop_motion(restore=True)
         items = [(self.row_to_remote[i], self.row_to_size[i]) for i in sel if i in self.row_to_remote]
         self.cancel_event = threading.Event()
-        self.transfer_btn.configure(state=tk.DISABLED)
+        self.update_selection_buttons()
         self.change_dest_btn.configure(state=tk.DISABLED)
         self.set_play_enabled(False)
         self.cancel_btn.configure(state=tk.NORMAL)
@@ -898,7 +1032,16 @@ class App:
         self.row_to_remote.clear()
         self.row_to_size.clear()
         self.row_to_mtime.clear()
+        self.add_file_rows(files)
+        self.update_selection_buttons()
+
+    def add_file_rows(self, files):
+        known = set(self.row_to_remote.values())
+        added = []
         for path, mtime, size in files:
+            if path in known:
+                continue
+            known.add(path)
             name = f'{icon_for(path)} {os.path.basename(path)}'
             folder = path.split('/')[2] if path.count('/') >= 2 else ''
             size_mb = f'{(size or 0) / 1_000_000:.1f} MB'
@@ -907,33 +1050,43 @@ class App:
             self.row_to_remote[row] = path
             self.row_to_size[row] = size
             self.row_to_mtime[row] = mtime
+            added.append(row)
+        return added
 
     def drain_queue(self):
         try:
             while True:
                 kind, payload = ui_queue.get_nowait()
                 if kind == 'connecting':
-                    self.stop_preview()
-                    self.preview_cache.clear()
-                    self.show_text_preview('')
-                    self.status_var.set(f'Connecting to {payload}...')
+                    self.change_phone(payload)
+                    self.status_var.set('Connecting to iPhone…')
                 elif kind == 'connected':
-                    self.status_var.set(f'Connected: {payload} - scanning...')
+                    self.status_var.set(f'Finding files on {payload}…')
                 elif kind == 'files':
-                    self.populate(payload)
-                    self.status_var.set(f'{len(payload)} files (newest {self.state["folder_count"]} folders)')
+                    self.show_file_page(payload)
+                elif kind == 'scan_complete':
+                    self.finish_scan(*payload)
                 elif kind == 'disconnected':
-                    self.status_var.set('Waiting for device...')
-                    self.preview_cache.clear()
-                    self.populate([])
+                    self.change_phone(None)
+                    self.status_var.set('Connect your iPhone')
                 elif kind == 'error':
                     self.status_var.set(f'Error: {payload}')
+                    self.update_scan_buttons()
                 elif kind == 'preview':
                     self.finish_preview(*payload)
                 elif kind == 'motion_frame':
                     self.receive_motion_frame(*payload)
                 elif kind == 'motion_finished':
                     self.finish_motion(*payload)
+                elif kind == 'open_complete':
+                    self.open_future = None
+                    self.update_selection_buttons()
+                    if self.cancel_event is None:
+                        try:
+                            payload.result()
+                            self.status_var.set('Opened file')
+                        except Exception as error:
+                            self.status_var.set(f'Could not open file: {error}')
                 elif kind == 'transfer_progress':
                     index, total, name, bytes_done, total_bytes, rate, eta = payload
                     pct = (bytes_done / total_bytes * 100) if total_bytes else 100
@@ -949,9 +1102,9 @@ class App:
                 elif kind == 'transfer_complete':
                     fut = payload
                     self.cancel_btn.configure(state=tk.DISABLED)
-                    self.transfer_btn.configure(state=tk.NORMAL)
                     self.change_dest_btn.configure(state=tk.NORMAL)
                     self.cancel_event = None
+                    self.update_selection_buttons()
                     if isinstance(self.preview_cache.get(self.preview_key), VideoCover):
                         self.set_play_enabled(True)
                     self.transfer_future = None
@@ -980,11 +1133,10 @@ def main():
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
 
-    state = {'folder_count': INITIAL_FOLDERS}
-    asyncio.run_coroutine_threadsafe(device_watch_loop(state), loop)
+    asyncio.run_coroutine_threadsafe(device_watch_loop(), loop)
 
     root = tk.Tk()
-    App(root, loop, state)
+    App(root, loop)
     root.mainloop()
 
 

@@ -92,7 +92,7 @@ class AppTransferSelectionTest(unittest.TestCase):
                  unittest.mock.patch.object(iphone_viewer, 'fetch_preview_bytes', fake_fetch_preview_bytes):
                 root = tk.Tk()
                 root.withdraw()
-                app = iphone_viewer.App(root, loop, {'folder_count': 2})
+                app = iphone_viewer.App(root, loop)
                 files = [
                     ('/DCIM/150APPLE/IMG_0001.JPG', datetime.now(), 1000),
                     ('/DCIM/150APPLE/IMG_0002.JPG', datetime.now(), 2000),
@@ -104,6 +104,9 @@ class AppTransferSelectionTest(unittest.TestCase):
                 # simulates ctrl-click: row 0, then row 2, deliberately skipping row 1
                 app.tree.selection_set(row_ids[0])
                 app.tree.selection_add(row_ids[2])
+                app.on_select(None)
+                self.assertEqual(app.transfer_btn.cget('text'), 'Transfer 2 files')
+                self.assertEqual(str(app.open_btn.cget('state')), tk.DISABLED)
                 app.transfer_selected()
 
                 deadline = time.monotonic() + 2
@@ -144,7 +147,7 @@ class AppTransferSelectionTest(unittest.TestCase):
         thread.start()
         root = tk.Tk()
         root.withdraw()
-        app = iphone_viewer.App(root, loop, {'folder_count': 2})
+        app = iphone_viewer.App(root, loop)
         try:
             with unittest.mock.patch.object(iphone_viewer, 'pull_bulk', stalled_pull), \
                  unittest.mock.patch.object(iphone_viewer, 'ui_queue', queue.Queue()):
@@ -183,7 +186,7 @@ class AppTransferSelectionTest(unittest.TestCase):
             with unittest.mock.patch.object(iphone_viewer, 'pull_bulk', slow_pull_bulk):
                 root = tk.Tk()
                 root.withdraw()
-                app = iphone_viewer.App(root, loop, {'folder_count': 2})
+                app = iphone_viewer.App(root, loop)
                 app.populate([('/DCIM/150APPLE/IMG_0001.JPG', datetime.now(), 1000)])
                 row_id = app.tree.get_children()[0]
                 app.tree.selection_set(row_id)
@@ -235,7 +238,7 @@ class AppPreviewSelectionTest(unittest.TestCase):
         thread.start()
         root = tk.Tk()
         root.withdraw()
-        app = iphone_viewer.App(root, loop, {'folder_count': 2})
+        app = iphone_viewer.App(root, loop)
         try:
             with unittest.mock.patch.object(iphone_viewer, 'fetch_video_preview', preview), \
                  unittest.mock.patch.object(iphone_viewer, 'ui_queue', queue.Queue()):
@@ -250,17 +253,18 @@ class AppPreviewSelectionTest(unittest.TestCase):
                 wait_for(lambda: app.current_preview_image is not None)
                 self.assertEqual(calls, [(last, 9_000_000_000)])
                 self.assertEqual(set(app.tree.selection()), {first_row, last_row})
-                self.assertEqual(app.video_duration.cget('text'), '48:35')
-                self.assertEqual(app.video_duration.pack_info()['side'], tk.BOTTOM)
+                self.assertEqual(app.play_button.cget('text'), 'Play preview 48:35')
+                self.assertTrue(app.play_button.cget('image'))
                 self.assertEqual(float(app.play_button.place_info()['relx']), 0.5)
                 self.assertEqual(float(app.play_button.place_info()['rely']), 0.5)
                 self.assertEqual(str(app.play_button['state']), 'normal')
                 self.assertEqual(app.play_button['cursor'], 'hand2')
-                normal_color = app.play_button['background']
+                normal_image = app.play_image
                 app.highlight_play_button(True)
-                self.assertNotEqual(app.play_button['background'], normal_color)
+                normal_pixel = root.tk.call(str(normal_image), 'get', 22, 5)
+                self.assertNotEqual(root.tk.call(str(app.play_image), 'get', 22, 5), normal_pixel)
                 app.highlight_play_button(False)
-                self.assertEqual(app.play_button['background'], normal_color)
+                self.assertEqual(root.tk.call(str(app.play_image), 'get', 22, 5), normal_pixel)
 
                 app.tree.selection_set(first_row)
                 app.on_select(None)
@@ -270,6 +274,52 @@ class AppPreviewSelectionTest(unittest.TestCase):
                 self.assertIsNotNone(app.current_preview_image)
                 wait_for(cancelled.is_set)
                 self.assertEqual(calls, [(last, 9_000_000_000), (first, 6_000_000_000)])
+        finally:
+            app.on_close()
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+
+class AppFileListTest(unittest.TestCase):
+    def test_earlier_files_add_to_the_list_without_discarding_selection(self):
+        newest = '/DCIM/102APPLE/newest.AAE'
+        earlier = '/DCIM/100APPLE/earlier.AAE'
+        calls = []
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        root = tk.Tk()
+        root.withdraw()
+        app = iphone_viewer.App(root, loop)
+
+        async def scan(serial, count, before):
+            calls.append((serial, count, before))
+            return iphone_viewer.FilePage([(earlier, datetime(2026, 12, 1), 20)], ['100APPLE'], False)
+
+        try:
+            with unittest.mock.patch.object(app, 'scan_files', scan), \
+                 unittest.mock.patch.object(iphone_viewer, 'ui_queue', queue.Queue()):
+                app.change_phone('test-phone')
+                app.show_file_page(iphone_viewer.FilePage(
+                    [(newest, datetime(2026, 12, 24), 20)], ['102APPLE', '101APPLE'], True,
+                ))
+                (selected,) = app.tree.get_children()
+                app.tree.selection_set(selected)
+                app.on_select(None)
+                app.earlier_btn.invoke()
+                self.assertEqual(str(app.earlier_btn.cget('state')), tk.DISABLED)
+                app.earlier_btn.invoke()
+                deadline = time.monotonic() + 2
+                while app.scan_future is not None and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.01)
+                self.assertEqual(calls, [('test-phone', 2, '101APPLE')])
+                self.assertEqual([app.row_to_remote[row] for row in app.tree.get_children()], [newest, earlier])
+                self.assertEqual(app.tree.selection(), (selected,))
+                self.assertEqual(str(app.open_btn.cget('state')), tk.NORMAL)
+                self.assertEqual(str(app.earlier_btn.cget('state')), tk.DISABLED)
+                self.assertIn('All 2 files shown', app.status_var.get())
         finally:
             app.on_close()
             loop.call_soon_threadsafe(loop.stop)
